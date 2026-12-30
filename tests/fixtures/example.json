@@ -1,0 +1,5 @@
+{
+  "name": "Prexx sample",
+  "items": [1, 2, 3],
+  "text": "Spaces inside strings stay intact"
+}

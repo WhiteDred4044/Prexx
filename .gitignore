@@ -1,0 +1,8 @@
+/target/
+/.tools/
+/rustup-init.exe
+*.log
+*.log.*
+*.tmp
+*.part
+.prexx/
