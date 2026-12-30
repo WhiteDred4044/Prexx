@@ -201,16 +201,25 @@ fn image_bytes(
     mode: Mode,
 ) -> Result<(Vec<u8>, String), AppError> {
     let original = image::load_from_memory(input).map_err(|e| AppError::new("E_PROCESS", e))?;
-    let mut img =
-        if options.max_width > 0 && original.width() > options.max_width && mode != Mode::Convert {
-            original.resize(
+    let mut img = if mode != Mode::Convert {
+        match (options.image_width, options.image_height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => {
+                if options.lock_aspect {
+                    original.resize(w, h, image::imageops::FilterType::Lanczos3)
+                } else {
+                    original.resize_exact(w, h, image::imageops::FilterType::Lanczos3)
+                }
+            }
+            _ if options.max_width > 0 && original.width() > options.max_width => original.resize(
                 options.max_width,
                 u32::MAX,
                 image::imageops::FilterType::Lanczos3,
-            )
-        } else {
-            original
-        };
+            ),
+            _ => original,
+        }
+    } else {
+        original
+    };
     let mut best = Vec::new();
     let mut met = false;
     let q_start = if mode == Mode::Convert {
@@ -238,7 +247,13 @@ fn image_bytes(
             }
             q = q.saturating_sub(5).max(45);
         }
-        if met || mode == Mode::Convert || scale == 7 || img.width() <= 32 || img.height() <= 32 {
+        if met
+            || mode == Mode::Convert
+            || (options.image_width.is_none() && options.max_width == 0)
+            || scale == 7
+            || img.width() <= 32
+            || img.height() <= 32
+        {
             break;
         }
         let w = (img.width() as f32 * 0.85) as u32;
@@ -419,6 +434,11 @@ pub fn process_with_progress(
 ) -> Result<ReportRow, AppError> {
     let start = Instant::now();
     let before = fs::metadata(input)?.len();
+    if let (Some(w), Some(h)) = (options.image_width, options.image_height) {
+        if w == 0 || h == 0 || w > 16384 || h > 16384 || u64::from(w) * u64::from(h) > 100_000_000 {
+            return Err(AppError::new("E_TARGET", "Invalid image dimensions"));
+        }
+    }
     if !options.fps.is_finite()
         || !options.trim_start.is_finite()
         || !options.trim_end.is_finite()
@@ -452,7 +472,6 @@ pub fn process_with_progress(
     } else {
         settings.output.clone()
     };
-    fs::create_dir_all(&dir)?;
     let out = storage::output_path(input, &dir, &format, &settings.conflict)?;
     let mut row = ReportRow {
         input: input.to_owned(),
@@ -477,6 +496,7 @@ pub fn process_with_progress(
     if cancel.load(Ordering::Relaxed) {
         return Err(AppError::new("E_CANCEL", "Cancelled"));
     }
+    fs::create_dir_all(&dir)?;
     let mut warning = String::new();
     if package {
         use std::io::Write;
@@ -526,6 +546,8 @@ pub fn process_with_progress(
                 if mode == Mode::Compress
                     && encoded.len() >= bytes.len()
                     && options.max_width == 0
+                    && options.image_width.is_none()
+                    && options.image_height.is_none()
                     && options.keep_metadata
                 {
                     encoded = bytes.clone();

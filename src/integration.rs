@@ -66,3 +66,38 @@ pub fn open_folder(path: &Path) -> std::io::Result<()> {
     cmd.arg(path).spawn()?;
     Ok(())
 }
+pub fn copy_text(text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+    #[cfg(windows)]
+    let mut command = Command::new("clip");
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("pbcopy");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            Command::new("wl-copy")
+        } else {
+            let mut command = Command::new("xclip");
+            command.args(["-selection", "clipboard"]);
+            command
+        }
+    };
+    let mut child = command.stdin(Stdio::piped()).spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        #[cfg(windows)]
+        {
+            stdin.write_all(&[0xff, 0xfe])?;
+            for unit in text.encode_utf16() {
+                stdin.write_all(&unit.to_le_bytes())?;
+            }
+        }
+        #[cfg(not(windows))]
+        stdin.write_all(text.as_bytes())?;
+    }
+    if child.wait()?.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("Clipboard command failed"))
+    }
+}

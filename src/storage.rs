@@ -33,6 +33,9 @@ impl From<io::Error> for AppError {
     }
 }
 pub fn data_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("PREXX_DATA_DIR") {
+        return PathBuf::from(path);
+    }
     ProjectDirs::from("org", "Prexx", "Prexx")
         .map(|d| d.data_local_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from(".prexx"))

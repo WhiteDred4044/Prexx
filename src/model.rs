@@ -76,6 +76,15 @@ pub struct Options {
     pub audio_copy: bool,
     #[serde(default)]
     pub strip_rust_comments: bool,
+    #[serde(default)]
+    pub image_width: Option<u32>,
+    #[serde(default)]
+    pub image_height: Option<u32>,
+    #[serde(default = "default_true")]
+    pub lock_aspect: bool,
+}
+fn default_true() -> bool {
+    true
 }
 fn default_audio_bitrate() -> u32 {
     128
@@ -101,6 +110,9 @@ impl Default for Options {
             audio_channels: 0,
             audio_copy: false,
             strip_rust_comments: false,
+            image_width: None,
+            image_height: None,
+            lock_aspect: true,
         }
     }
 }

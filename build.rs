@@ -20,5 +20,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     bundles.push_str("];\n");
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("Missing OUT_DIR")?);
     fs::write(out.join("bundles.rs"), bundles)?;
+    tauri_build::build();
     Ok(())
 }

@@ -1,26 +1,23 @@
 # Prexx progress
 
-## Implemented
+## Completed
 
-- Rust desktop application, CLI, queue, worker controls and Windows tray/hotkeys in `src/`.
-- Image and FFmpeg video processing, JSON minification, ZIP packaging, atomic outputs, compatibility checks, reports and rotating logs.
-- English/Polish bundles in `locales/`, generated bundle discovery in `build.rs`, settings and presets.
-- Unit tests in modules and end-to-end tests in `tests/pipeline.rs`. Usage and platform limitations in `README.md`.
+- Replaced egui with a Tauri 2 shell and an embedded TypeScript/CSS frontend. The workspace has a unified drop/browse card, immediate per-file controls, quality and size estimates, conversion toggle, queue filtering and batch progress.
+- Added complete dark, light, contrast, Nord and amber themes, accent and density settings, live English/Polish switching, and advanced settings for shortcuts, presets, diagnostics and logs.
+- Kept Rust processing, atomic output, compatibility checks, queue controls, reports, tray integration and selection fallback. Added image dimensions, video controls, window geometry persistence and an optional local data directory.
+- Changed `frontend/`, `src/`, `locales/`, `tests/pipeline.rs`, `Cargo.toml`, `Cargo.lock`, `build.rs`, Tauri configuration and capabilities, npm configuration, icons, scripts, README and ignore rules.
 
 ## Verification
 
-- Windows `cargo check --offline` passed.
-- Windows `cargo test --offline` passed, 13 tests including image, ZIP, JSON and FFmpeg remux pipelines.
-- Windows `cargo build --offline` passed.
-- The main window and options dialog were inspected interactively. Styling was adjusted after inspection.
+- Windows Node 24, npm 11, Tauri CLI 2.13, Rust/Cargo and WebView2 were available.
+- `npm run build` and `cargo check --offline` passed.
+- `cargo test --offline` passed 16 tests, including the FFmpeg remux integration test.
+- `cargo build --offline --features custom-protocol` and `npm run tauri -- build --debug --no-bundle` passed for the embedded Windows application.
+- The embedded Windows app was visually checked for file selection, inline options and theme switching.
 
-## Known issues and TODOs
+## Known issues and next step
 
-- Windows tray and Explorer selection require interactive verification. Linux/macOS tray and startup are unavailable.
-- Global shortcuts cannot distinguish left Shift. Wayland may reject global registration.
-- Pause applies between files. Memory budget is estimated. Cleanup supports validated JSON and explicit Rust comment removal; other text can be packaged without modification.
-- GUI has not been visually inspected. Video encoders depend on the local FFmpeg build.
-
-## Resume
-
-For further work, verify tray and Explorer selection interactively on Windows, then run `cargo check`, `cargo test` and `cargo build`. The workspace toolchain can be used by setting `RUSTUP_HOME` to `.tools/rustup` and `CARGO_HOME` to `.tools/cargo`.
+- Global shortcut libraries do not distinguish left and right Shift. Explorer selection depends on the foreground Explorer window; other managers use clipboard, drag/drop or CLI fallback.
+- Tray interaction, startup registration and non-Windows builds still need platform-specific manual verification. The system webview retains its baseline memory while hidden.
+- Size estimates are approximate. Pause applies between files, and the worker memory ceiling is an estimate. Video codec availability depends on the local FFmpeg installation.
+- Next step: run `npm run tauri -- build` on each target platform, then verify tray, shortcuts and selection in an interactive desktop session.

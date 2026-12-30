@@ -4,3 +4,4 @@ pub mod integration;
 pub mod model;
 pub mod queue;
 pub mod storage;
+pub mod workspace;

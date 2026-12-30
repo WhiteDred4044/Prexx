@@ -1,167 +1,270 @@
-use eframe::egui;
-use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use std::sync::mpsc::{self, Receiver};
+use prexx::{
+    i18n::Translator,
+    integration,
+    model::{Mode, Options, Settings},
+    queue, storage, workspace,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-pub enum Action {
-    Compress,
-    Convert,
-    Show,
-    Quit,
+pub struct AppState {
+    settings: Mutex<Settings>,
+    running: Mutex<Option<queue::Control>>,
+    keys: Mutex<Vec<Shortcut>>,
+    quitting: AtomicBool,
+    suspended: AtomicBool,
 }
-pub struct Desktop {
-    manager: Option<GlobalHotKeyManager>,
-    keys: Vec<HotKey>,
-    pub events: Receiver<Action>,
-    #[cfg(windows)]
-    tray: Option<tray_icon::TrayIcon>,
-}
-impl Desktop {
-    pub fn new(ctx: &egui::Context) -> Self {
-        let (tx, events) = mpsc::channel();
-        let sender = tx.clone();
-        let repaint = ctx.clone();
-        let ids = std::sync::Arc::new(std::sync::Mutex::new((0_u32, 0_u32)));
-        let callback_ids = ids.clone();
-        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-            if event.state != HotKeyState::Pressed {
-                return;
-            }
-            let (compress, convert) = *callback_ids.lock().unwrap_or_else(|e| e.into_inner());
-            let action = if event.id == compress {
-                Some(Action::Compress)
-            } else if event.id == convert {
-                Some(Action::Convert)
-            } else {
-                None
-            };
-            if let Some(action) = action {
-                let _ = sender.send(action);
-                repaint.request_repaint();
-            }
-        }));
-        let manager = GlobalHotKeyManager::new().ok();
-        #[cfg(windows)]
-        {
-            let sender = tx.clone();
-            let repaint = ctx.clone();
-            tray_icon::menu::MenuEvent::set_event_handler(Some(
-                move |e: tray_icon::menu::MenuEvent| {
-                    let action = match e.id.as_ref() {
-                        "show" => Some(Action::Show),
-                        "quit" => Some(Action::Quit),
-                        _ => None,
-                    };
-                    if let Some(action) = action {
-                        let _ = sender.send(action);
-                        repaint.request_repaint();
-                    }
-                },
-            ));
-        }
-        let _ = HOTKEY_IDS.set(ids);
+impl AppState {
+    pub fn new(settings: Settings) -> Self {
         Self {
-            manager,
-            keys: Vec::new(),
-            events,
-            #[cfg(windows)]
-            tray: None,
+            settings: Mutex::new(settings),
+            running: Mutex::new(None),
+            keys: Mutex::new(Vec::new()),
+            quitting: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
         }
     }
-    pub fn keys(&mut self, compress: &str, convert: &str) -> Result<(), String> {
-        let a = parse_key(compress).map_err(|e| format!("Compress: {e}"))?;
-        let b = parse_key(convert).map_err(|e| format!("Convert: {e}"))?;
-        if a.id() == b.id() {
-            return Err("Shortcuts must differ".into());
-        }
-        let manager = self
-            .manager
-            .as_ref()
-            .ok_or("Global hotkeys unavailable on this desktop")?;
-        let old = std::mem::take(&mut self.keys);
-        for key in &old {
-            let _ = manager.unregister(*key);
-        }
-        if let Err(e) = manager.register(a) {
-            for key in &old {
-                if manager.register(*key).is_ok() {
-                    self.keys.push(*key);
-                }
-            }
-            return Err(e.to_string());
-        }
-        if let Err(e) = manager.register(b) {
-            let _ = manager.unregister(a);
-            for key in &old {
-                if manager.register(*key).is_ok() {
-                    self.keys.push(*key);
-                }
-            }
-            return Err(e.to_string());
-        }
-        if let Some(ids) = HOTKEY_IDS.get() {
-            *ids.lock().unwrap_or_else(|e| e.into_inner()) = (a.id(), b.id());
-        }
-        self.keys = vec![a, b];
-        Ok(())
-    }
-    pub fn tray(&mut self, enabled: bool, show: &str, quit: &str) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            use tray_icon::{
-                menu::{Menu, MenuItem},
-                Icon, TrayIconBuilder,
-            };
-            if !enabled {
-                self.tray = None;
-                return Ok(());
-            }
-            if self.tray.is_some() {
-                return Ok(());
-            }
-            let menu = Menu::new();
-            menu.append(&MenuItem::with_id("show", show, true, None))
-                .map_err(|e| e.to_string())?;
-            menu.append(&MenuItem::with_id("quit", quit, true, None))
-                .map_err(|e| e.to_string())?;
-            let mut pixels = Vec::new();
-            for y in 0..32 {
-                for x in 0..32 {
-                    let mark = (7..12).contains(&x) && (6..26).contains(&y)
-                        || (12..23).contains(&x) && ((6..11).contains(&y) || (15..20).contains(&y));
-                    pixels.extend_from_slice(if mark {
-                        &[255, 255, 255, 255]
-                    } else {
-                        &[43, 91, 197, 255]
-                    });
-                }
-            }
-            let icon = Icon::from_rgba(pixels, 32, 32).map_err(|e| e.to_string())?;
-            self.tray = Some(
-                TrayIconBuilder::new()
-                    .with_tooltip("Prexx")
-                    .with_icon(icon)
-                    .with_menu(Box::new(menu))
-                    .build()
-                    .map_err(|e| e.to_string())?,
-            );
-            Ok(())
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (show, quit);
-            if enabled {
-                Err("Tray integration is available on Windows".into())
+}
+fn settings(state: &AppState) -> Settings {
+    state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+fn parse_shortcut(text: &str) -> Result<Shortcut, String> {
+    let normalized = text
+        .split('+')
+        .map(|s| {
+            if s.trim().eq_ignore_ascii_case("LShift") || s.trim().eq_ignore_ascii_case("RShift") {
+                "Shift"
             } else {
-                Ok(())
+                s.trim()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    normalized.parse::<Shortcut>().map_err(|e| e.to_string())
+}
+fn show(app: &AppHandle) {
+    app.state::<AppState>()
+        .suspended
+        .store(false, Ordering::Relaxed);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+    let _ = app.emit("workspace-visible", ());
+}
+fn register_keys(app: &AppHandle, state: &AppState, config: &Settings) -> Result<(), String> {
+    let keys = [
+        parse_shortcut(&config.compress_key)?,
+        parse_shortcut(&config.convert_key)?,
+    ];
+    if keys[0].id() == keys[1].id() {
+        return Err("E_SHORTCUT".into());
+    }
+    let old = std::mem::take(&mut *state.keys.lock().unwrap_or_else(|e| e.into_inner()));
+    let plugin = app.global_shortcut();
+    for key in &old {
+        let _ = plugin.unregister(*key);
+    }
+    fn register(app: &AppHandle, key: Shortcut, mode: &'static str) -> Result<(), String> {
+        app.global_shortcut()
+            .on_shortcut(key, move |app, _, event| {
+                if event.state != ShortcutState::Pressed {
+                    return;
+                }
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let paths = integration::selected_files();
+                    show(&app);
+                    let _ = app.emit("open-action", json!({ "mode": mode, "paths": paths }));
+                });
+            })
+            .map_err(|e| e.to_string())
+    }
+    if let Err(error) =
+        register(app, keys[0], "compress").and_then(|_| register(app, keys[1], "convert"))
+    {
+        for key in keys {
+            let _ = plugin.unregister(key);
+        }
+        let mut restored = Vec::new();
+        for (i, key) in old.into_iter().enumerate() {
+            if register(app, key, if i == 0 { "compress" } else { "convert" }).is_ok() {
+                restored.push(key);
             }
         }
+        *state.keys.lock().unwrap_or_else(|e| e.into_inner()) = restored;
+        return Err(error);
     }
+    *state.keys.lock().unwrap_or_else(|e| e.into_inner()) = keys.to_vec();
+    Ok(())
+}
+fn tray_menu(app: &AppHandle, language: &str) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let tr = Translator::new(language);
+    let show = tauri::menu::MenuItem::with_id(app, "show", tr.t("show"), true, None::<&str>)?;
+    let quit = tauri::menu::MenuItem::with_id(app, "quit", tr.t("quit"), true, None::<&str>)?;
+    tauri::menu::Menu::with_items(app, &[&show, &quit])
+}
+pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let state = app.state::<AppState>();
+    let config = settings(&state);
+    if let Some(window) = app.get_webview_window("main") {
+        let [width, height] = config.window_size;
+        if width >= 760.0 && height >= 520.0 {
+            window.set_size(tauri::LogicalSize::new(width, height))?;
+        }
+        if let Some([x, y]) = config.window_position {
+            window.set_position(tauri::LogicalPosition::new(x, y))?;
+        }
+    }
+    if let Err(e) = register_keys(app, &state, &config) {
+        let _ = storage::log("WARN", &e);
+    }
+    let tray = tauri::tray::TrayIconBuilder::with_id("prexx")
+        .icon(tauri::image::Image::from_bytes(include_bytes!(
+            "../icons/icon.png"
+        ))?)
+        .tooltip("Prexx")
+        .menu(&tray_menu(app, &config.language)?)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => show(app),
+            "quit" => request_quit(app),
+            _ => {}
+        })
+        .build(app)?;
+    tray.set_visible(config.tray)?;
+    if config.tray && std::env::args().any(|a| a == "--background") {
+        state.suspended.store(true, Ordering::Relaxed);
+        if let Some(window) = app.get_webview_window("main") {
+            window.hide()?;
+        }
+    }
+    Ok(())
+}
+fn request_quit(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.quitting.store(true, Ordering::Relaxed);
+    let active = state
+        .running
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(control) = active {
+        control.cancel();
+    } else {
+        app.exit(0);
+    }
+}
+pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
+    let state = window.state::<AppState>();
+    match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            save_window_geometry(window, &state);
+            let transition = prexx::model::background_transition(
+                settings(&state).tray,
+                state.quitting.load(Ordering::Relaxed),
+            );
+            if transition == prexx::model::Background::Tray {
+                state.suspended.store(true, Ordering::Relaxed);
+                let _ = window.emit("workspace-hidden", ());
+                let _ = window.hide();
+            } else {
+                request_quit(window.app_handle());
+            }
+        }
+        WindowEvent::Resized(_) if window.is_minimized().unwrap_or(false) => {
+            if !state.suspended.swap(true, Ordering::Relaxed) {
+                let _ = window.emit("workspace-hidden", ());
+            }
+            let config = settings(&state);
+            if config.tray && config.minimize_to_tray {
+                let _ = window.hide();
+                let _ = window.unminimize();
+            }
+        }
+        WindowEvent::Focused(true) if state.suspended.swap(false, Ordering::Relaxed) => {
+            let _ = window.emit("workspace-visible", ());
+        }
+        WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+            let _ = window.emit("files-dropped", paths);
+        }
+        _ => {}
+    }
+}
+fn save_window_geometry(window: &tauri::Window, state: &AppState) {
+    if window.is_minimized().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
+        return;
+    }
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let mut config = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(size) = window.inner_size() {
+        let size = size.to_logical::<f32>(scale);
+        config.window_size = [size.width, size.height];
+    }
+    if let Ok(position) = window.outer_position() {
+        let position = position.to_logical::<f32>(scale);
+        config.window_position = Some([position.x, position.y]);
+    }
+    let _ = storage::save_settings(&config);
+}
+#[tauri::command]
+pub fn bootstrap(state: State<'_, AppState>) -> Value {
+    let config = settings(&state);
+    let tr = Translator::new(&config.language);
+    let paths = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--background")
+        .collect::<Vec<_>>();
+    json!({ "settings": config, "messages": tr.messages(), "languages": Translator::languages().collect::<Vec<_>>(), "paths": paths })
+}
+#[tauri::command]
+pub fn translations(language: String) -> Value {
+    json!(Translator::new(&language).messages())
+}
+#[tauri::command]
+pub fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: Settings,
+) -> Result<(), String> {
+    let previous = settings(&state);
+    if previous.compress_key != config.compress_key || previous.convert_key != config.convert_key {
+        register_keys(&app, &state, &config)?;
+    }
+    #[cfg(windows)]
+    if previous.start_with_os != config.start_with_os {
+        startup(config.start_with_os)?;
+    }
+    if let Some(tray) = app.tray_by_id("prexx") {
+        tray.set_visible(config.tray).map_err(|e| e.to_string())?;
+        tray.set_menu(Some(
+            tray_menu(&app, &config.language).map_err(|e| e.to_string())?,
+        ))
+        .map_err(|e| e.to_string())?;
+    }
+    storage::save_settings(&config).map_err(|e| e.to_string())?;
+    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = config;
+    Ok(())
 }
 #[cfg(windows)]
-pub fn startup(enabled: bool) -> Result<(), String> {
+fn startup(enabled: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut cmd = std::process::Command::new("reg");
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let mut cmd = std::process::Command::new("reg");
     if enabled {
         cmd.args(["add", key, "/v", "Prexx", "/t", "REG_SZ", "/d"])
             .arg(format!("\"{}\" --background", exe.display()))
@@ -176,33 +279,291 @@ pub fn startup(enabled: bool) -> Result<(), String> {
         Err(String::from_utf8_lossy(&out.stderr).into_owned())
     }
 }
-static HOTKEY_IDS: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<(u32, u32)>>> =
-    std::sync::OnceLock::new();
-fn parse_key(value: &str) -> Result<HotKey, global_hotkey::hotkey::HotKeyParseError> {
-    let normalized = value
-        .split('+')
-        .map(|part| {
-            if part.trim().eq_ignore_ascii_case("LShift")
-                || part.trim().eq_ignore_ascii_case("RShift")
-            {
-                "Shift"
-            } else {
-                part.trim()
-            }
+#[tauri::command]
+pub async fn pick_files(folder: bool) -> Result<Vec<PathBuf>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if folder {
+            rfd::FileDialog::new().pick_folder().into_iter().collect()
+        } else {
+            rfd::FileDialog::new().pick_files().unwrap_or_default()
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+#[tauri::command]
+pub async fn collect_files(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut files = Vec::new();
+        for path in paths {
+            queue::collect(&path, &mut files).map_err(|e| e.to_string())?;
+        }
+        Ok(files)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn summarize_files(paths: Vec<PathBuf>) -> Result<Vec<workspace::FileInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .iter()
+            .map(|p| workspace::summary(p).map_err(|e| e.to_string()))
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn inspect_file(
+    path: PathBuf,
+    state: State<'_, AppState>,
+) -> Result<workspace::FileInfo, String> {
+    let config = settings(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        workspace::inspect(&path, &config).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn estimate(path: PathBuf, options: Options) -> Result<workspace::Estimate, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        workspace::estimate(&path, &options).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[derive(Deserialize)]
+pub struct UiJob {
+    path: PathBuf,
+    options: Options,
+    relative_dir: PathBuf,
+}
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum BatchEvent {
+    Started {
+        index: usize,
+    },
+    Progress {
+        index: usize,
+        fraction: f64,
+        rate: f64,
+    },
+    Finished {
+        index: usize,
+        row: storage::ReportRow,
+    },
+    Failed {
+        index: usize,
+        error: String,
+    },
+    Complete,
+}
+#[tauri::command]
+pub fn start_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    jobs: Vec<UiJob>,
+    mode: Mode,
+    dry_run: bool,
+) -> Result<(), String> {
+    let mut running = state.running.lock().unwrap_or_else(|e| e.into_inner());
+    if running.is_some() {
+        return Err("E_BUSY".into());
+    }
+    let jobs = jobs
+        .into_iter()
+        .map(|j| queue::Job {
+            path: j.path,
+            options: j.options,
+            relative_dir: j.relative_dir,
         })
-        .collect::<Vec<_>>()
-        .join("+");
-    normalized.parse()
+        .collect();
+    let (control, rx) = queue::start(jobs, mode, settings(&state), dry_run);
+    *running = Some(control);
+    std::thread::spawn(move || {
+        while let Ok(event) = rx.recv() {
+            let payload = match event {
+                queue::Event::Started(index) => BatchEvent::Started { index },
+                queue::Event::Progress(index, fraction, rate) => BatchEvent::Progress {
+                    index,
+                    fraction,
+                    rate,
+                },
+                queue::Event::Finished(index, row) => BatchEvent::Finished { index, row },
+                queue::Event::Failed(index, error) => BatchEvent::Failed { index, error },
+                queue::Event::Complete => {
+                    let state = app.state::<AppState>();
+                    *state.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let _ = app.emit("batch-event", BatchEvent::Complete);
+                    if state.quitting.load(Ordering::Relaxed) {
+                        app.exit(0);
+                    }
+                    break;
+                }
+            };
+            let _ = app.emit("batch-event", payload);
+        }
+    });
+    Ok(())
+}
+#[tauri::command]
+pub fn control_batch(state: State<'_, AppState>, action: String) -> Result<(), String> {
+    let running = state.running.lock().unwrap_or_else(|e| e.into_inner());
+    let control = running.as_ref().ok_or("E_BUSY")?;
+    match action.as_str() {
+        "pause" => control.pause(),
+        "resume" => control.resume(),
+        "cancel" => control.cancel(),
+        _ => return Err("E_BUSY".into()),
+    }
+    Ok(())
+}
+#[tauri::command]
+pub fn window_action(app: AppHandle, action: String) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("E_IO")?;
+    match action.as_str() {
+        "drag" => window.start_dragging(),
+        "minimize" => window.minimize(),
+        "maximize" => {
+            if window.is_maximized().unwrap_or(false) {
+                window.unmaximize()
+            } else {
+                window.maximize()
+            }
+        }
+        "close" => window.close(),
+        _ => return Err("E_IO".into()),
+    }
+    .map_err(|e| e.to_string())
+}
+#[tauri::command]
+pub async fn export_report(rows: Vec<storage::ReportRow>) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("JSON", &["json"])
+            .add_filter("CSV", &["csv"])
+            .add_filter("Markdown", &["md"])
+            .save_file()
+        else {
+            return Ok(false);
+        };
+        let data =
+            storage::report(&rows, &prexx::model::extension(&path)).map_err(|e| e.to_string())?;
+        storage::atomic_write(&path, &data, true).map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub fn open_folder(path: PathBuf) -> Result<(), String> {
+    integration::open_folder(&path).map_err(|e| e.to_string())
+}
+#[tauri::command]
+pub fn copy_report(rows: Vec<storage::ReportRow>) -> Result<(), String> {
+    let data = storage::report(&rows, "md").map_err(|e| e.to_string())?;
+    let text = String::from_utf8(data).map_err(|e| e.to_string())?;
+    integration::copy_text(&text).map_err(|e| e.to_string())
+}
+#[tauri::command]
+pub async fn paste_files() -> Result<Vec<PathBuf>, String> {
+    tauri::async_runtime::spawn_blocking(integration::clipboard_files)
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+pub async fn diagnostics(state: State<'_, AppState>, paths: Vec<PathBuf>) -> Result<Value, String> {
+    let config = settings(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut tools = Vec::new();
+        for name in ["ffmpeg", "ffprobe"] {
+            let override_path = if name == "ffmpeg" {
+                config.ffmpeg.clone()
+            } else {
+                config.ffmpeg.parent().map(|p| p.join(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" })).unwrap_or_default()
+            };
+            let found = prexx::engine::find_tool(name, &override_path);
+            let version = found.as_ref().and_then(|path| {
+                std::process::Command::new(path).arg("-version").output().ok()
+            }).and_then(|out| String::from_utf8_lossy(&out.stdout).lines().next().map(str::to_owned));
+            tools.push(json!({ "name": name, "path": found, "version": version }));
+        }
+        let disks: Vec<_> = paths.iter().chain(std::iter::once(&config.output)).map(|path| {
+            let mut existing = path.as_path();
+            while !existing.exists() {
+                match existing.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
+                    _ => { existing = std::path::Path::new("."); break; }
+                }
+            }
+            json!({ "path": path, "available": fs2::available_space(existing).ok() })
+        }).collect();
+        json!({ "cores": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1), "tools": tools, "disks": disks })
+    }).await.map_err(|e| e.to_string())
+}
+#[tauri::command]
+pub async fn read_logs() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = storage::data_dir().join("logs").join("prexx.log");
+        if !path.exists() {
+            return Ok(String::new());
+        }
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(65_536)))
+            .map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn exchange_presets(
+    presets: Vec<(String, Options)>,
+    import: bool,
+) -> Result<Option<Vec<(String, Options)>>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dialog = rfd::FileDialog::new().add_filter("JSON", &["json"]);
+        if import {
+            let Some(path) = dialog.pick_file() else {
+                return Ok(None);
+            };
+            let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+            if metadata.len() > 1_048_576 {
+                return Err("E_IO: Preset file is too large".into());
+            }
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let values = serde_json::from_slice(&bytes).map_err(|e| format!("E_JSON: {e}"))?;
+            Ok(Some(values))
+        } else {
+            let Some(path) = dialog.save_file() else {
+                return Ok(None);
+            };
+            let bytes = serde_json::to_vec_pretty(&presets).map_err(|e| e.to_string())?;
+            storage::atomic_write(&path, &bytes, true).map_err(|e| e.to_string())?;
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn default_shortcuts_are_distinct() -> Result<(), Box<dyn std::error::Error>> {
-        let a = parse_key("LShift+Alt+C")?;
-        let b = parse_key("LShift+Alt+V")?;
-        assert_ne!(a.id(), b.id());
-        assert_eq!(a.id(), parse_key("Shift+Alt+C")?.id());
+    fn shortcut_shift_aliases_and_modes() -> Result<(), String> {
+        let compress = parse_shortcut("LShift+Alt+C")?;
+        let right_shift = parse_shortcut("RShift+Alt+C")?;
+        let convert = parse_shortcut("LShift+Alt+V")?;
+        assert_eq!(compress.id(), right_shift.id());
+        assert_ne!(compress.id(), convert.id());
+        assert!(parse_shortcut("not-a-key").is_err());
         Ok(())
     }
 }

@@ -43,6 +43,11 @@ impl Translator {
     pub fn languages() -> impl Iterator<Item = &'static str> {
         BUNDLES.iter().map(|(code, _)| *code)
     }
+    pub fn messages(&self) -> BTreeMap<String, String> {
+        let mut messages = self.english.clone();
+        messages.extend(self.active.clone());
+        messages
+    }
 }
 #[cfg(test)]
 mod tests {

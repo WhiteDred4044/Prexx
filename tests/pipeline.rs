@@ -116,6 +116,83 @@ fn image_pipeline_and_report() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn explicit_image_dimensions_are_applied() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("dimensions.png");
+    image::RgbImage::from_pixel(100, 50, image::Rgb([30, 60, 90])).save(&input)?;
+    let settings = Settings {
+        output: dir.path().join("out"),
+        ..Settings::default()
+    };
+    let options = Options {
+        image_width: Some(40),
+        image_height: Some(30),
+        lock_aspect: false,
+        ..Options::default()
+    };
+    let row = engine::process(
+        &input,
+        &options,
+        Mode::Compress,
+        &settings,
+        &Arc::new(AtomicBool::new(false)),
+        false,
+    )?;
+    let output = row.output.as_ref().ok_or("Missing output")?;
+    assert_eq!(image::image_dimensions(output)?, (40, 30));
+    Ok(())
+}
+
+#[test]
+fn estimate_tracks_target_and_quality() -> Result<(), Box<dyn std::error::Error>> {
+    use prexx::model::{SizeUnit, Target};
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("sample.jpg");
+    image::RgbImage::from_pixel(100, 100, image::Rgb([30, 60, 90])).save(&input)?;
+    let options = Options {
+        target: Target::Cap,
+        amount: 0.5,
+        unit: SizeUnit::KiB,
+        margin: 1.0,
+        ..Options::default()
+    };
+    let estimate = prexx::workspace::estimate(&input, &options)?;
+    assert!(estimate.output <= 512);
+    assert!((45..=100).contains(&estimate.suggested_quality));
+    Ok(())
+}
+
+#[test]
+fn size_target_respects_original_dimensions_and_dry_run_writes_nothing(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use prexx::model::{SizeUnit, Target};
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("sample.png");
+    image::RgbImage::from_pixel(100, 50, image::Rgb([30, 60, 90])).save(&input)?;
+    let output = dir.path().join("out");
+    let settings = Settings {
+        output: output.clone(),
+        ..Settings::default()
+    };
+    let options = Options {
+        target: Target::Cap,
+        amount: 0.01,
+        unit: SizeUnit::KiB,
+        margin: 1.0,
+        ..Options::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    engine::process(&input, &options, Mode::Compress, &settings, &cancel, true)?;
+    assert!(!output.exists());
+    let row = engine::process(&input, &options, Mode::Compress, &settings, &cancel, false)?;
+    assert_eq!(
+        image::image_dimensions(row.output.as_ref().ok_or("Missing output")?)?,
+        (100, 50)
+    );
+    Ok(())
+}
+
+#[test]
 fn invalid_input_leaves_original_unchanged() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("invalid.json");
