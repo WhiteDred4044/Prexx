@@ -40,6 +40,9 @@ pub enum SizeUnit {
     #[default]
     MiB,
     GiB,
+    KB,
+    MB,
+    GB,
 }
 impl SizeUnit {
     fn bytes(self) -> f64 {
@@ -47,6 +50,9 @@ impl SizeUnit {
             Self::KiB => 1024.0,
             Self::MiB => 1_048_576.0,
             Self::GiB => 1_073_741_824.0,
+            Self::KB => 1_000.0,
+            Self::MB => 1_000_000.0,
+            Self::GB => 1_000_000_000.0,
         }
     }
 }
@@ -82,6 +88,10 @@ pub struct Options {
     pub image_height: Option<u32>,
     #[serde(default = "default_true")]
     pub lock_aspect: bool,
+    #[serde(default)]
+    pub conflict: Option<Conflict>,
+    #[serde(default)]
+    pub custom_suffix: Option<String>,
 }
 fn default_true() -> bool {
     true
@@ -96,7 +106,7 @@ impl Default for Options {
             amount: 10.0,
             margin: 0.95,
             format: String::new(),
-            quality: 90,
+            quality: 100,
             max_width: 0,
             keep_metadata: true,
             fps: 0.0,
@@ -113,6 +123,8 @@ impl Default for Options {
             image_width: None,
             image_height: None,
             lock_aspect: true,
+            conflict: None,
+            custom_suffix: None,
         }
     }
 }
@@ -198,8 +210,53 @@ pub fn background_transition(tray_enabled: bool, quit: bool) -> Background {
 pub enum Conflict {
     #[default]
     Suffix,
+    Custom,
     Overwrite,
     Skip,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomTheme {
+    pub name: String,
+    pub colors: std::collections::BTreeMap<String, String>,
+}
+impl Default for CustomTheme {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            colors: Default::default(),
+        }
+    }
+}
+pub fn validate_themes(themes: &[CustomTheme]) -> Result<(), &'static str> {
+    let mut names = std::collections::BTreeSet::new();
+    for theme in themes {
+        let name = theme.name.trim();
+        if name.is_empty()
+            || name.chars().count() > 40
+            || name == "__preview"
+            || name
+                .chars()
+                .any(|c| c.is_control() || r#"\\/:*?"<>|"#.contains(c))
+            || !names.insert(name.to_owned())
+        {
+            return Err("E_THEME");
+        }
+        for key in [
+            "bg", "surface", "raised", "input", "border", "text", "muted", "accent",
+        ] {
+            let Some(color) = theme.colors.get(key) else {
+                return Err("E_THEME");
+            };
+            if color.len() != 7
+                || !color.starts_with('#')
+                || !color[1..].bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                return Err("E_THEME");
+            }
+        }
+    }
+    Ok(())
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -214,18 +271,30 @@ pub struct Settings {
     pub ffmpeg: PathBuf,
     pub compress_key: String,
     pub convert_key: String,
+    #[serde(skip_deserializing, default)]
     pub mode: ModeState,
     pub filter: String,
     pub presets: Vec<(String, Options)>,
+    #[serde(skip_deserializing, default)]
     pub overrides: std::collections::BTreeMap<PathBuf, Options>,
     pub window_size: [f32; 2],
     pub window_position: Option<[f32; 2]>,
     pub start_with_os: bool,
     pub minimize_to_tray: bool,
     pub memory_budget_mib: usize,
+    #[serde(skip_deserializing, default)]
     pub default_options: Options,
     pub preserve_tree: bool,
     pub accent: String,
+    pub custom_suffix: String,
+    pub size_system: String,
+    pub background: String,
+    pub glass: bool,
+    pub glass_opacity: u8,
+    pub glass_blur: u8,
+    pub eco: bool,
+    pub contrast_lock: bool,
+    pub custom_themes: Vec<CustomTheme>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -251,7 +320,16 @@ impl Default for Settings {
             memory_budget_mib: 1024,
             default_options: Options::default(),
             preserve_tree: true,
-            accent: "Blue".into(),
+            accent: "Default".into(),
+            custom_suffix: "_custom".into(),
+            size_system: "Binary".into(),
+            background: "Solid".into(),
+            glass: false,
+            glass_opacity: 90,
+            glass_blur: 6,
+            eco: false,
+            contrast_lock: false,
+            custom_themes: Vec::new(),
         }
     }
 }
@@ -259,6 +337,26 @@ impl Default for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn custom_theme_validation() {
+        let colors = [
+            "bg", "surface", "raised", "input", "border", "text", "muted", "accent",
+        ]
+        .into_iter()
+        .map(|key| (key.to_owned(), "#123abc".to_owned()))
+        .collect();
+        let theme = CustomTheme {
+            name: "My theme".into(),
+            colors,
+        };
+        assert!(validate_themes(&[theme.clone()]).is_ok());
+        assert!(validate_themes(&[theme.clone(), theme]).is_err());
+        assert!(validate_themes(&[CustomTheme {
+            name: "../bad".into(),
+            ..CustomTheme::default()
+        }])
+        .is_err());
+    }
     #[test]
     fn routing() {
         let mut state = ModeState::default();
@@ -297,5 +395,20 @@ mod tests {
         assert_eq!(background_transition(true, false), Background::Tray);
         assert_eq!(background_transition(false, false), Background::Quit);
         assert_eq!(background_transition(true, true), Background::Quit);
+    }
+    #[test]
+    fn processing_choices_are_not_restored_from_settings() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut saved = Settings::default();
+        saved.mode.convert_only = true;
+        saved.default_options.quality = 10;
+        saved
+            .overrides
+            .insert(PathBuf::from("a.png"), saved.default_options.clone());
+        let loaded: Settings = serde_json::from_slice(&serde_json::to_vec(&saved)?)?;
+        assert!(!loaded.mode.convert_only);
+        assert!(loaded.overrides.is_empty());
+        assert_eq!(loaded.default_options.quality, 100);
+        Ok(())
     }
 }

@@ -128,9 +128,11 @@ pub fn estimate(path: &Path, options: &Options) -> Result<Estimate, AppError> {
     let original = std::fs::metadata(path)?.len();
     let q = f64::from(options.quality.clamp(1, 100)) / 100.0;
     let mut ratio = match model::kind(path) {
-        Kind::Image if matches!(model::extension(path).as_str(), "jpg" | "jpeg") => {
-            (q * q).max(0.08)
-        }
+        Kind::Image => match model::extension(path).as_str() {
+            "jpg" | "jpeg" => (q * q).max(0.08),
+            "png" | "webp" => (0.25 + 0.75 * q.sqrt()).min(1.0),
+            _ => 1.0,
+        },
         Kind::Video => (q * q).max(0.1),
         Kind::Text | Kind::Json
             if options.package_text || options.cleanup_json || options.strip_rust_comments =>
@@ -146,7 +148,7 @@ pub fn estimate(path: &Path, options: &Options) -> Result<Estimate, AppError> {
             }
         }
     }
-    let mut output = (original as f64 * ratio).round() as u64;
+    let output = (original as f64 * ratio).round() as u64;
     let mut suggested_quality = options.quality;
     if options.target == Target::Cap {
         if let Some(cap) = model::target_bytes(original, options)
@@ -155,9 +157,8 @@ pub fn estimate(path: &Path, options: &Options) -> Result<Estimate, AppError> {
             if original > 0 {
                 suggested_quality = (100.0 * (cap as f64 / original as f64).sqrt())
                     .round()
-                    .clamp(45.0, 100.0) as u8;
+                    .clamp(1.0, 100.0) as u8;
             }
-            output = output.min(cap);
         }
     }
     Ok(Estimate {

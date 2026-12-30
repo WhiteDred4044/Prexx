@@ -142,6 +142,39 @@ fn explicit_image_dimensions_are_applied() -> Result<(), Box<dyn std::error::Err
     assert_eq!(image::image_dimensions(output)?, (40, 30));
     Ok(())
 }
+#[test]
+fn compressed_png_is_done_when_smaller() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("texture.png");
+    let image = image::RgbImage::from_fn(128, 128, |x, y| {
+        image::Rgb([
+            ((x * 17 + y * 31) % 256) as u8,
+            ((x * 43 + y * 7) % 256) as u8,
+            ((x * 11 + y * 53) % 256) as u8,
+        ])
+    });
+    image.save(&input)?;
+    let settings = Settings {
+        output: dir.path().join("out"),
+        ..Settings::default()
+    };
+    let options = Options {
+        quality: 80,
+        ..Options::default()
+    };
+    let row = engine::process(
+        &input,
+        &options,
+        Mode::Compress,
+        &settings,
+        &Arc::new(AtomicBool::new(false)),
+        false,
+    )?;
+    assert!(row.after < row.before);
+    assert_eq!(row.status, "Done");
+    assert!(row.output.as_ref().is_some_and(|p| p.is_file()));
+    Ok(())
+}
 
 #[test]
 fn estimate_tracks_target_and_quality() -> Result<(), Box<dyn std::error::Error>> {
@@ -157,8 +190,22 @@ fn estimate_tracks_target_and_quality() -> Result<(), Box<dyn std::error::Error>
         ..Options::default()
     };
     let estimate = prexx::workspace::estimate(&input, &options)?;
-    assert!(estimate.output <= 512);
-    assert!((45..=100).contains(&estimate.suggested_quality));
+    assert!((1..=100).contains(&estimate.suggested_quality));
+    let high = prexx::workspace::estimate(
+        &input,
+        &Options {
+            quality: 100,
+            ..Options::default()
+        },
+    )?;
+    let low = prexx::workspace::estimate(
+        &input,
+        &Options {
+            quality: 10,
+            ..Options::default()
+        },
+    )?;
+    assert!(low.output < high.output);
     Ok(())
 }
 

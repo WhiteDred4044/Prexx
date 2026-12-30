@@ -37,6 +37,7 @@ fn cli(args: &[String], mut settings: Settings) -> Result<(), Box<dyn std::error
             path,
             options: options.clone(),
             relative_dir: PathBuf::new(),
+            mode: None,
         })
         .collect();
     let (_, rx) = queue::start(
@@ -98,7 +99,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             desktop::window_action,
             desktop::export_report,
             desktop::open_folder,
+            desktop::resave_outputs,
             desktop::copy_report,
+            desktop::copy_text,
             desktop::paste_files,
             desktop::diagnostics,
             desktop::read_logs,

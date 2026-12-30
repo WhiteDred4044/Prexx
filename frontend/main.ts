@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { icon } from "./icons";
+import { applyTheme, colorKeys, snapshotTheme, validThemeName } from "./theme";
 import type { BatchEvent, Bootstrap, Entry, Estimate, FileInfo, Mode, Options, Settings, Unit } from "./types";
 import "./styles.css";
 
@@ -8,6 +9,7 @@ const root = document.querySelector<HTMLDivElement>("#app")!;
 let settings: Settings;
 let messages: Record<string, string> = {};
 let languages: string[] = [];
+let language = "en";
 let entries: Entry[] = [];
 let selected = -1;
 let page: "workspace" | "settings" = "workspace";
@@ -29,19 +31,21 @@ let logFilter = "";
 let presetName = "";
 let presetIndex = 0;
 let dryRun = false;
+let themeDraft: { name: string; colors: Record<string, string>; original?: string } | null = null;
 const t = (key: string) => messages[key] ?? key;
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, c =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] ?? c));
 const tr = (key: string) => esc(t(key));
 const current = () => entries[selected];
 const clone = <T>(v: T): T => structuredClone(v);
-const mode = (): Mode => settings.mode.convert_only ? "Convert" : settings.mode.also_convert ? "CompressConvert" : "Compress";
-const units: Record<Unit, number> = { KiB: 1024, MiB: 1048576, GiB: 1073741824 };
+const mode = (): Mode => settings.mode.convert_only ? "Convert" : "Compress";
+const units: Record<Unit, number> = { KiB: 1024, MiB: 1048576, GiB: 1073741824, KB: 1000, MB: 1000000, GB: 1000000000 };
+const displayUnits = (): Unit[] => settings?.size_system === "Decimal" ? ["KB", "MB", "GB"] : ["KiB", "MiB", "GiB"];
 function size(bytes: number): string {
   const n = Math.max(0, bytes);
-  if (n >= units.GiB) return (n / units.GiB).toFixed(2) + " GiB";
-  if (n >= units.MiB) return (n / units.MiB).toFixed(2) + " MiB";
-  return (n / units.KiB).toFixed(1) + " KiB";
+  const [small, medium, large] = displayUnits();
+  const unit = n >= units[large] ? large : n >= units[medium] ? medium : small;
+  return (n / units[unit]).toLocaleString(settings?.language || undefined, { maximumFractionDigits: unit === small ? 1 : 2 }) + " " + unit;
 }
 function button(action: string, label: string, glyph: string, cls = "", extra = ""): string {
   return '<button type="button" class="btn ' + cls + '" data-action="' + action + '" ' + extra + '>' +
@@ -86,11 +90,11 @@ function qualityControl(o: Options): string {
   const target = o.target === "Cap" ? o.amount : "";
   return '<section class="section"><div class="section-heading"><span class="section-icon">' + icon("compress", 19) +
     '</span><h3>' + tr("quality_slider") + '</h3><span class="value-chip" id="quality-value">' + o.quality + '</span></div>' +
-    '<input class="quality-range" type="range" min="45" max="100" step="1" value="' + o.quality + '" data-field="quality" aria-label="' + tr("quality_slider") + '">' +
+    '<input class="quality-range" type="range" min="1" max="100" step="1" value="' + o.quality + '" data-field="quality" aria-label="' + tr("quality_slider") + '">' +
     '<div class="stops">' + stops.slice().reverse().map(([v, k]) => '<button data-action="quality-stop" data-value="' + v + '">' + tr(k) + '</button>').join("") + '</div>' +
     '<div class="target-row"><label class="field grow"><span>' + tr("target_size") + ' <small>' + tr("optional") + '</small></span>' +
     '<input type="number" data-field="target" min="0.001" step="any" value="' + esc(target) + '" placeholder="—"></label>' +
-    selectField("unit", "size", o.unit, [["KiB", "KiB"], ["MiB", "MiB"], ["GiB", "GiB"]]) + '</div>' +
+    selectField("unit", "size", o.unit, displayUnits().map(u => [u, u])) + '</div>' +
     '<div class="estimate"><span>' + tr("estimate") + '</span><strong id="estimate-value">' + estimateText() + '</strong></div></section>';
 }
 function estimateText(): string {
@@ -136,8 +140,8 @@ function conversion(e: Entry): string {
   const formats = e.info.kind === "image" ? ["jpg", "png", "webp", "bmp", "tiff"] :
     e.info.kind === "video" ? ["mp4", "mkv", "webm", "mov"] : [];
   if (!formats.length) return only ? '<section class="section"><span class="hint">' + tr("no_conversion") + '</span></section>' : "";
-  const toggle = only ? "" : check("also_convert", "also_convert", settings.mode.also_convert);
-  const show = only || settings.mode.also_convert;
+  const toggle = only ? "" : check("also_convert", "also_convert", e.alsoConvert);
+  const show = only || e.alsoConvert;
   return '<section class="section"><div class="section-heading"><span class="section-icon">' + icon("convert", 19) +
     '</span><h3>' + tr("conversion") + '</h3></div>' + toggle +
     (show ? selectField("format", "format", oFormat(e), [["", t("format_original")], ...formats.map(f => [f, f.toUpperCase()] as [string, string])]) +
@@ -151,6 +155,16 @@ function chooseConversion(e: Entry): void {
     e.options.format = formats.find(f => f !== original) ?? "";
 }
 function oFormat(e: Entry): string { return e.options.format; }
+const conflictChoices: [string, string][] = [["Suffix", "counter"], ["Custom", "custom_suffix_label"], ["Overwrite", "overwrite"], ["Skip", "skip"]];
+function suffixField(field: string, value: string): string {
+  return '<label class="field"><span>' + tr("custom_suffix_label") + '</span><input maxlength="64" ' + field + ' value="' + esc(value) + '"></label>';
+}
+function fileConflict(e: Entry): string {
+  const o = e.options;
+  return '<section class="section"><h3>' + tr("conflict") + '</h3>' +
+    selectField("conflict", "conflict", o.conflict ?? "", [["", t("use_settings")], ...conflictChoices.map(([v,k]) => [v, t(k)] as [string,string])]) +
+    ((o.conflict ?? settings.conflict) === "Custom" ? suffixField('data-field="custom_suffix"', o.custom_suffix ?? settings.custom_suffix) : "") + '</section>';
+}
 function workspace(): string {
   const e = current();
   const options = e ? '<div class="selected-head"><div class="file-thumb">' +
@@ -159,7 +173,7 @@ function workspace(): string {
     '</strong><span>' + esc(size(e.info.bytes)) + (e.info.width && e.info.height ? " · " + e.info.width + " × " + e.info.height : "") +
     '</span></div></div>' +
     (!settings.mode.convert_only && (e.info.kind === "image" || e.info.kind === "video") ? qualityControl(e.options) : "") +
-    (!settings.mode.convert_only ? typeControls(e) : "") + conversion(e) :
+    (!settings.mode.convert_only ? typeControls(e) : "") + conversion(e) + fileConflict(e) :
     '<div class="empty-workspace"><div class="empty-icon">' + icon("sliders", 28) + '</div><h3>' + tr("processing") +
     '</h3><span>' + tr("select_file") + '</span></div>';
   return '<main class="main"><div class="page-heading"><div><span class="eyebrow">' + tr("local_only") +
@@ -171,6 +185,8 @@ function workspace(): string {
 function queuePanel(): string {
   const rows = entries.map((e, i) => '<div class="queue-row ' + (selected === i ? "selected" : "") + '" data-search="' + esc(e.info.name.toLocaleLowerCase()) + '"' +
     (e.info.name.toLocaleLowerCase().includes(queueFilter.toLocaleLowerCase()) ? "" : " hidden") + '>' +
+    (e.report?.output && !running ? '<input class="result-check" type="checkbox" data-result-index="' + i + '" aria-label="' + tr("select_result") + '"' +
+      (e.checked ? " checked" : "") + '>' : "") +
     '<button class="queue-select" data-action="select" data-index="' + i + '"><span class="queue-icon">' +
     icon(e.info.kind === "text" ? "text" : e.info.kind, 19) + '</span><span class="queue-name"><strong>' + esc(e.info.name) +
     '</strong><small>' + esc(size(e.info.bytes)) + '</small></span></button>' +
@@ -190,7 +206,10 @@ function queuePanel(): string {
     (entries.length && !running ? button("clear", "clear", "close", "quiet") : "") +
     (entries.some(e => e.report) ? button("report", "report", "text", "quiet") +
       button("copy-report", "copy_report", "clipboard", "quiet") : "") +
-    (entries.some(e => e.report?.output) ? button("open-output", "open_output", "folder", "quiet") : "") + '</div></aside>';
+    (!running && entries.some(e => e.report?.output) ? button("open-output", "open_output", "folder", "quiet") +
+      button("resave-all", "save_all", "folder", "quiet") +
+      button("resave-selected", "save_selected", "folder", "quiet", entries.some(e => e.checked && e.report?.output) ? "" : "disabled") +
+      button("compress-selected", "compress_selected", "compress", "primary", entries.some(e => e.checked && e.report?.output) ? "" : "disabled") : "") + '</div></aside>';
 }
 function batchSummary(): string {
   const reports = entries.flatMap(e => e.report ? [e.report] : []);
@@ -203,7 +222,7 @@ function batchSummary(): string {
   const remaining = progress > 0 ? Math.round(elapsed * (1 - progress) / progress) : 0;
   return '<div class="batch-summary"><div class="summary-line"><strong>' + tr(running ? "progress" : "summary") +
     '</strong><span>' + Math.round(progress * 100) + '%</span></div><progress max="1" value="' + progress + '"></progress>' +
-    (running ? '<div class="summary-line"><span>' + (rate / units.MiB).toFixed(1) + ' MiB/s</span><span>' +
+    (running ? '<div class="summary-line"><span>' + esc(size(rate * units.MiB)) + '/s</span><span>' +
       tr("eta") + ' · ' + remaining + ' s</span></div>' : "") +
     (reports.length ? '<div class="summary-line"><span>' + tr("saved") + '</span><strong>' +
       esc(size(Math.max(0, before - after))) + ' · ' + (before ? Math.max(0, (before - after) / before * 100).toFixed(1) : "0") + '%</strong></div>' : "") + '</div>';
@@ -216,9 +235,11 @@ function settingCheck(key: keyof Settings, label: string, value: boolean): strin
     '><span class="switch"></span><span>' + tr(label) + '</span></label>';
 }
 function settingsPage(): string {
-  const themes = [["Dark", "dark"], ["Light", "light"], ["High Contrast", "contrast"], ["Nord / Slate", "nord"], ["Terminal / Amber", "amber"], ["System", "system"]];
+  const themes = [["Dark", "dark"], ["Light", "light"], ["High Contrast", "contrast"], ["Nord / Slate", "nord"], ["Terminal / Amber", "amber"], ["Graphite", "graphite"], ["Forest", "forest"], ["Dusk", "dusk"], ["System", "system"]];
   const themeButtons = themes.map(([v, k]) => '<button class="theme-choice ' + (settings.theme === v ? "chosen" : "") +
-    '" data-action="theme" data-value="' + esc(v) + '"><span class="swatch swatch-' + k + '"></span>' + tr(k) + '</button>').join("");
+    '" data-action="theme" data-value="' + esc(v) + '"><span class="swatch swatch-' + k + '"></span>' + tr(k) + '</button>').join("") +
+    settings.custom_themes.map(th => '<button class="theme-choice ' + (settings.theme === "custom:" + th.name ? "chosen" : "") +
+      '" data-action="theme" data-value="custom:' + esc(th.name) + '">' + esc(th.name) + '</button>').join("");
   return '<main class="main settings-page"><div class="page-heading"><div><span class="eyebrow">' + tr("general") +
     '</span><h1>' + tr("settings") + '</h1></div>' + button("back", "back", "back", "secondary") + '</div>' +
     '<div class="settings-grid"><article class="panel settings-card"><div class="panel-title">' + icon("settings") +
@@ -228,17 +249,32 @@ function settingsPage(): string {
       '<option value="' + esc(v) + '"' + (settings.language === v ? " selected" : "") + '>' + esc(label) + '</option>').join("") +
     '</select></label><div class="field-label">' + tr("theme") + '</div><div class="theme-grid">' + themeButtons + '</div>' +
     '<label class="field"><span>' + tr("accent") + '</span><select data-setting="accent">' +
-    [["Blue", "blue"], ["Teal", "teal"], ["Violet", "violet"], ["Rose", "rose"]].map(([v, k]) =>
+    [["Default", "default"], ["Blue", "blue"], ["Teal", "teal"], ["Violet", "violet"], ["Rose", "rose"]].map(([v, k]) =>
       '<option value="' + v + '"' + (settings.accent === v ? " selected" : "") + '>' + tr(k) + '</option>').join("") +
     '</select></label>' +
+    settingCheck("contrast_lock", "contrast_lock", settings.contrast_lock) +
+    (settings.contrast_lock && settings.theme === "High Contrast" ? '<span class="hint">' + tr("accent_locked") + '</span>' : "") +
+    '<label class="field"><span>' + tr("background") + '</span><select data-setting="background">' +
+    [["Solid", "solid"], ["Gradient", "gradient"], ["Pattern", "pattern"]].map(([v,k]) => '<option value="' + v + '"' +
+      (settings.background === v ? " selected" : "") + '>' + tr(k) + '</option>').join("") + '</select></label>' +
+    settingCheck("glass", "glass", settings.glass) +
+    (settings.glass ? settingRange("glass_opacity", "opacity", settings.glass_opacity, 50, 100) +
+      settingRange("glass_blur", "blur", settings.glass_blur, 0, 12) : "") +
+    settingCheck("eco", "eco", settings.eco) +
+    button("theme-edit", "custom_theme", "sliders", "secondary") + themeEditor() +
     settingCheck("compact", "compact", settings.compact) + '</div></article>' +
     '<article class="panel settings-card"><div class="panel-title">' + icon("folder") + '<h2>' + tr("general") +
-    '</h2></div><div class="section">' + settingField("output", "output", settings.output) +
+    '</h2></div><div class="section"><label class="field"><span>' + tr("output") + '</span><input readonly value="' +
+    esc(settings.output || t("same_folder")) + '"></label>' +
     button("output-folder", "browse", "folder", "secondary") +
     '<label class="field"><span>' + tr("conflict") + '</span><select data-setting="conflict">' +
-    [["Suffix", "rename"], ["Overwrite", "overwrite"], ["Skip", "skip"]].map(([v, k]) =>
+    conflictChoices.map(([v, k]) =>
       '<option value="' + v + '"' + (settings.conflict === v ? " selected" : "") + '>' + tr(k) + '</option>').join("") +
-    '</select></label>' + settingCheck("preserve_tree", "tree", settings.preserve_tree) +
+    '</select></label>' + (settings.conflict === "Custom" ? suffixField('data-setting="custom_suffix"', settings.custom_suffix) : "") +
+    '<label class="field"><span>' + tr("size_system") + '</span><select data-setting="size_system">' +
+    [["Binary", "binary"], ["Decimal", "decimal"]].map(([v,k]) => '<option value="' + v + '"' +
+      (settings.size_system === v ? " selected" : "") + '>' + tr(k) + '</option>').join("") + '</select></label>' +
+    settingCheck("preserve_tree", "tree", settings.preserve_tree) +
     settingCheck("tray", "tray", settings.tray) + settingCheck("minimize_to_tray", "minimize", settings.minimize_to_tray) +
     (navigator.platform.includes("Win") ? settingCheck("start_with_os", "startup", settings.start_with_os) : "") +
     '</div></article><article class="panel settings-card"><details><summary>' + icon("sliders") + tr("advanced") +
@@ -253,6 +289,19 @@ function settingsPage(): string {
     (logText ? '<input type="search" data-log-filter value="' + esc(logFilter) + '" placeholder="' + tr("filter_logs") +
       '" aria-label="' + tr("filter_logs") + '"><pre class="diagnostic-output" id="log-output">' + esc(filteredLogs()) + '</pre>' : "") +
     '</div></details></article></div></main>';
+}
+function settingRange(key: keyof Settings, label: string, value: number, min: number, max: number): string {
+  return '<label class="field"><span>' + tr(label) + ' · ' + value + '</span><input type="range" data-setting="' + key +
+    '" min="' + min + '" max="' + max + '" value="' + value + '"></label>';
+}
+function themeEditor(): string {
+  if (!themeDraft) return "";
+  return '<div class="theme-editor"><label class="field"><span>' + tr("theme_name") +
+    '</span><input data-theme-name maxlength="40" value="' + esc(themeDraft.name) + '"></label><div class="color-grid">' +
+    colorKeys.map(k => '<label class="field"><span>' + tr("color_" + k) + '</span><input type="color" data-theme-color="' +
+      k + '" value="' + esc(themeDraft!.colors[k] ?? "#777777") + '"></label>').join("") + '</div><div class="preset-actions">' +
+    button("theme-save", "save", "check", "secondary") + button("theme-cancel", "cancel", "close", "quiet") +
+    (themeDraft.original ? button("theme-delete", "remove", "close", "quiet") : "") + '</div></div>';
 }
 function presetControls(): string {
   return '<div class="preset-controls"><h3>' + tr("preset") + '</h3>' +
@@ -271,15 +320,14 @@ function filteredLogs(): string {
 function render(): void {
   if (!settings) return;
   const advancedOpen = root.querySelector("details")?.open ?? false;
-  document.documentElement.dataset.theme = ({
-    "Dark": "dark", "Light": "light", "High Contrast": "contrast", "Nord / Slate": "nord",
-    "Terminal / Amber": "amber", "System": "system"
-  } as Record<string, string>)[settings.theme] ?? "dark";
+  applyTheme(themeDraft ? { ...settings, accent: "Default", contrast_lock: false, theme: "custom:__preview", custom_themes: [...settings.custom_themes,
+    { name: "__preview", colors: themeDraft.colors }] } : settings, hidden);
   document.documentElement.dataset.density = settings.compact ? "compact" : "comfortable";
-  document.documentElement.dataset.accent = settings.accent === "Blue" ? "default" : settings.accent.toLowerCase();
-  document.documentElement.lang = settings.language || "en";
+  document.documentElement.lang = language;
   root.innerHTML = titlebar() + navigation() +
-    (error ? '<div class="error-bar" role="alert"><span>' + esc(error) + '</span><button class="icon-btn" data-action="dismiss" aria-label="' + tr("close") + '">' + icon("close", 16) + '</button></div>' : "") +
+    (error ? '<div class="warning-toast" role="alert"><div class="toast-mark">!</div><div class="toast-message"><strong>' + tr("warning") +
+      '</strong><span>' + esc(error) + '</span></div>' + button("copy-error", "copy_error", "clipboard", "secondary") +
+      '<button class="icon-btn" data-action="dismiss" aria-label="' + tr("close") + '">' + icon("close", 16) + '</button></div>' : "") +
     (page === "settings" ? settingsPage() : workspace());
   const details = root.querySelector("details");
   if (details) details.open = advancedOpen;
@@ -295,19 +343,28 @@ function persist(): void {
 function showError(e: unknown): void {
   const raw = String(e);
   const code = raw.match(/E_[A-Z_]+/)?.[0];
-  error = code && messages[code] ? t(code) + " · " + raw : raw;
+  showToast(code ? (messages[code] ?? t("E_PROCESS")) + " · " + raw : raw);
+}
+function showToast(message: string): void {
+  error = message;
   render();
 }
-function saveOptions(): void {
-  const e = current();
-  if (e) settings.overrides[e.info.path] = clone(e.options);
-  persist();
+function localMessage(message: string): string {
+  const keys: Record<string, string> = {
+    "Size target could not be reached within quality limits": "warning_target",
+    "Output exceeds the requested size": "warning_target",
+    "Output is larger than the original": "warning_larger",
+    "Image metadata is not retained by this encoder": "warning_metadata"
+  };
+  const found = new Set<string>();
+  for (const [phrase, key] of Object.entries(keys)) if (message.includes(phrase)) found.add(t(key));
+  return found.size ? [...found].join(" · ") : message.trim();
 }
 function requestEstimate(source: "normal" | "target" | "quality" = "normal"): void {
   window.clearTimeout(estimateTimer);
   const version = ++estimateVersion;
   const e = current();
-  if (!e || settings.mode.convert_only) { estimate = null; return; }
+  if (!e || settings.mode.convert_only || hidden) { estimate = null; return; }
   estimateTimer = window.setTimeout(async () => {
     try {
       const options = clone(e.options);
@@ -321,14 +378,12 @@ function requestEstimate(source: "normal" | "target" | "quality" = "normal"): vo
         if (slider) slider.value = String(e.options.quality);
         const chip = root.querySelector("#quality-value");
         if (chip) chip.textContent = String(e.options.quality);
-        saveOptions();
         requestEstimate();
       }
       if (source === "quality" && e.options.target === "Cap") {
         e.options.amount = result.output / units[e.options.unit];
         const target = root.querySelector<HTMLInputElement>('[data-field="target"]');
         if (target) target.value = String(Number(e.options.amount.toPrecision(4)));
-        saveOptions();
       }
       const label = root.querySelector("#estimate-value");
       if (label) label.textContent = "~" + size(result.original) + " → ~" + size(result.output) + " (−" + size(result.saved) + ")";
@@ -341,6 +396,7 @@ async function select(index: number): Promise<void> {
   selected = index; estimate = null; page = "workspace";
   const e = current(); const version = ++inspectVersion;
   render(); requestEstimate();
+  if (hidden) return;
   try {
     const info = await invoke<FileInfo>("inspect_file", { path: e.info.path });
     if (version !== inspectVersion || current() !== e) return;
@@ -361,7 +417,7 @@ function relativeDir(path: string, roots: string[]): string {
   }
   return "";
 }
-async function addPaths(paths: string[]): Promise<void> {
+async function addPaths(paths: string[], requeue = false): Promise<void> {
   if (!paths.length || running) return;
   try {
     const files = await invoke<string[]>("collect_files", { paths });
@@ -369,20 +425,25 @@ async function addPaths(paths: string[]): Promise<void> {
     const summaries = await invoke<FileInfo[]>("summarize_files", { paths: fresh });
     const first = entries.length;
     for (const info of summaries) {
-      entries.push({ info, options: clone(settings.overrides[info.path] ?? settings.default_options),
+      const options = clone(settings.default_options);
+      options.unit = displayUnits()[1];
+      entries.push({ info, options, alsoConvert: false,
         relative_dir: relativeDir(info.path, paths), status: "queued", progress: 0, rate: 0 });
       if (settings.mode.convert_only) chooseConversion(entries[entries.length - 1]);
     }
     if (entries.length > first) await select(first);
-  } catch (e) { showError(e); }
+  } catch (e) {
+    if (requeue) showToast(t("E_REQUEUE") + " · " + String(e)); else showError(e);
+  }
 }
 async function start(): Promise<void> {
   if (running) return;
   jobIndexes = entries.map((e, i) => ["queued", "failed", "blocked"].includes(e.status) ? i : -1).filter(i => i >= 0);
   if (!jobIndexes.length) return;
   const jobs = jobIndexes.map(i => {
-    const e = entries[i]; e.status = "queued"; e.progress = 0;
-    return { path: e.info.path, options: e.options, relative_dir: e.relative_dir };
+    const e = entries[i]; e.status = "queued"; e.progress = 0; e.checked = false; delete e.report;
+    return { path: e.info.path, options: e.options, relative_dir: e.relative_dir,
+      mode: settings.mode.convert_only ? "Convert" : e.alsoConvert ? "CompressConvert" : "Compress" };
   });
   running = true; paused = false; startedAt = Date.now(); error = ""; render();
   try { await invoke("start_batch", { jobs, mode: mode(), dryRun }); }
@@ -394,11 +455,14 @@ function batchEvent(event: BatchEvent): void {
   if (!e) return;
   if (event.type === "started") e.status = "running";
   if (event.type === "progress") { e.progress = event.fraction; e.rate = event.rate; }
-  if (event.type === "finished") { e.report = event.row; e.status = event.row.status.toLowerCase(); e.progress = 1; }
+  if (event.type === "finished") {
+    e.report = event.row; e.status = event.row.status.toLowerCase(); e.progress = 1;
+    if (e.status === "warning") showToast(localMessage(event.row.message) || t("processing_warning"));
+  }
   if (event.type === "failed") {
     e.status = event.error.startsWith("E_TOOL") || event.error.startsWith("E_FORMAT") ? "blocked" : "failed";
     const code = event.error.split(":")[0];
-    error = (messages[code] ?? code) + " · " + event.error;
+    showToast((messages[code] ?? t("E_PROCESS")) + " · " + event.error);
   }
   render();
 }
@@ -409,7 +473,11 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     if (name === "browse" || name === "folder") {
       const paths = await invoke<string[]>("pick_files", { folder: name === "folder" }); await addPaths(paths); return;
     }
-    if (name === "paste") { await addPaths(await invoke<string[]>("paste_files")); return; }
+    if (name === "paste") {
+      const paths = await invoke<string[]>("paste_files");
+      if (!paths.length) showToast(t("E_SELECTION")); else await addPaths(paths);
+      return;
+    }
     if (name === "compress" || name === "convert") {
       page = "workspace"; settings.mode.convert_only = name === "convert";
       if (settings.mode.convert_only) for (const entry of entries) chooseConversion(entry);
@@ -424,7 +492,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       return;
     }
     if (name === "clear" && !running) { entries = []; selected = -1; estimate = null; ++inspectVersion; render(); return; }
-    if (name === "quality-stop" && e) { e.options.quality = Number(element.dataset.value); saveOptions(); render(); requestEstimate("quality"); return; }
+    if (name === "quality-stop" && e) { e.options.quality = Number(element.dataset.value);  render(); requestEstimate("quality"); return; }
     if (name === "start") { await start(); return; }
     if (name === "pause" || name === "resume" || name === "cancel") {
       await invoke("control_batch", { action: name }); paused = name === "pause"; render(); return;
@@ -432,9 +500,49 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     if (name === "report") { await invoke("export_report", { rows: entries.flatMap(x => x.report ? [x.report] : []) }); return; }
     if (name === "copy-report") { await invoke("copy_report", { rows: entries.flatMap(x => x.report ? [x.report] : []) }); return; }
     if (name === "open-output") {
-      const output = entries.find(x => x.report?.output)?.report?.output;
-      if (output) await invoke("open_folder", { path: parent(output) });
+      const output = e?.report?.output ?? entries.find(x => x.report?.output)?.report?.output;
+      if (output) await invoke("open_folder", { path: output });
       return;
+    }
+    if (name === "resave-all" || name === "resave-selected" || name === "compress-selected") {
+      const paths = entries.filter(x => x.report?.output && (name === "resave-all" || x.checked)).map(x => x.report!.output!);
+      if (!paths.length) return;
+      if (name === "compress-selected") {
+        settings.mode.convert_only = false;
+        const fresh: string[] = [];
+        let first = -1;
+        for (const path of paths) {
+          const index = entries.findIndex(item => item.info.path === path);
+          if (index < 0) { fresh.push(path); continue; }
+          const entry = entries[index];
+          entry.options = clone(settings.default_options); entry.options.unit = displayUnits()[1];
+          entry.alsoConvert = false; entry.status = "queued"; entry.progress = 0; entry.checked = false; delete entry.report;
+          if (first < 0) first = index;
+        }
+        if (fresh.length) await addPaths(fresh, true);
+        else if (first >= 0) await select(first);
+      } else await invoke("resave_outputs", { paths });
+      return;
+    }
+    if (name === "copy-error") { await invoke("copy_text", { text: error }); return; }
+    if (name === "theme-edit") {
+      const existing = settings.custom_themes.find(th => "custom:" + th.name === settings.theme);
+      themeDraft = { name: existing?.name ?? "", colors: existing ? clone(existing.colors) : snapshotTheme(), original: existing?.name };
+      render(); return;
+    }
+    if (name === "theme-cancel") { themeDraft = null; render(); return; }
+    if (name === "theme-save" && themeDraft) {
+      const nameValue = themeDraft.name.trim();
+      if (!validThemeName(nameValue) || settings.custom_themes.some(th => th.name === nameValue && th.name !== themeDraft?.original)) {
+        showToast(t("E_THEME")); return;
+      }
+      if (themeDraft.original) settings.custom_themes = settings.custom_themes.filter(th => th.name !== themeDraft?.original);
+      settings.custom_themes.push({ name: nameValue, colors: clone(themeDraft.colors) });
+      settings.theme = "custom:" + nameValue; themeDraft = null; persist(); render(); return;
+    }
+    if (name === "theme-delete" && themeDraft?.original) {
+      settings.custom_themes = settings.custom_themes.filter(th => th.name !== themeDraft?.original);
+      settings.theme = "Dark"; themeDraft = null; persist(); render(); return;
     }
     if (name === "diagnostics") {
       const d = await invoke<{ cores: number; tools: { name: string; path: string | null; version: string | null }[];
@@ -457,8 +565,14 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     if (name === "preset-load") {
       const preset = settings.presets[presetIndex];
       if (preset) {
-        if (e) { e.options = clone(preset[1]); saveOptions(); }
-        else { settings.default_options = clone(preset[1]); persist(); }
+        if (e) {
+          e.options = clone(preset[1]);
+          const previous = units[e.options.unit];
+          const next = displayUnits()[1];
+          if (e.options.target === "Cap") e.options.amount = e.options.amount * previous / units[next];
+          e.options.unit = next;
+        }
+        else { showToast(t("select_file")); return; }
         requestEstimate(); render();
       }
       return;
@@ -473,7 +587,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       if (values) { settings.presets = values; presetIndex = 0; persist(); render(); }
       return;
     }
-    if (name === "theme") { settings.theme = element.dataset.value ?? "Dark"; render(); persist(); return; }
+    if (name === "theme") { themeDraft = null; settings.theme = element.dataset.value ?? "Dark"; render(); persist(); return; }
     if (name === "output-folder") {
       const paths = await invoke<string[]>("pick_files", { folder: true });
       if (paths[0]) { settings.output = paths[0]; render(); persist(); } return;
@@ -491,10 +605,24 @@ function fieldInput(input: HTMLInputElement | HTMLSelectElement, commit: boolean
   const value = input instanceof HTMLInputElement && input.type === "checkbox" ? input.checked : input.value;
   if (setting) {
     const target = settings as unknown as Record<string, unknown>;
-    target[setting] = input instanceof HTMLInputElement && input.type === "number" ? Number(value) : value;
+    const previousSystem = settings.size_system;
+    target[setting] = input instanceof HTMLInputElement && ["number", "range"].includes(input.type) ? Number(value) : value;
+    if (setting === "size_system" && previousSystem !== settings.size_system) {
+      for (const entry of entries) {
+        const old = units[entry.options.unit];
+        const next = displayUnits()[1];
+        if (entry.options.target === "Cap") entry.options.amount = entry.options.amount * old / units[next];
+        entry.options.unit = next;
+      }
+    }
+    if (setting === "glass_opacity" || setting === "glass_blur") {
+      applyTheme(settings, hidden);
+      const label = input.parentElement?.querySelector("span");
+      if (label) label.textContent = t(setting === "glass_opacity" ? "opacity" : "blur") + " · " + value;
+    }
     if (setting === "language" && commit) {
-      invoke<Record<string, string>>("translations", { language: String(value) }).then(m => {
-        messages = m; render(); persist();
+      invoke<{ messages: Record<string, string>; language: string }>("translations", { language: String(value) }).then(m => {
+        messages = m.messages; language = m.language; render(); persist();
       }).catch(showError);
     } else { persist(); if (commit && (input.type === "checkbox" || input instanceof HTMLSelectElement)) render(); }
     return;
@@ -506,17 +634,17 @@ function fieldInput(input: HTMLInputElement | HTMLSelectElement, commit: boolean
     case "quality":
       o.quality = Number(value);
       { const chip = root.querySelector("#quality-value"); if (chip) chip.textContent = String(value); }
-      saveOptions(); requestEstimate("quality"); return;
+       requestEstimate("quality"); return;
     case "target":
       if (String(value) && Number(value) > 0) { o.target = "Cap"; o.amount = Number(value); o.margin = 1; }
       else { o.target = "Quality"; }
-      saveOptions(); requestEstimate("target"); return;
+       requestEstimate("target"); return;
     case "unit": {
       const old = units[o.unit]; o.unit = value as Unit;
       if (o.target === "Cap") o.amount = o.amount * old / units[o.unit];
-      saveOptions(); render(); requestEstimate("target"); return;
+       render(); requestEstimate("target"); return;
     }
-    case "also_convert": settings.mode.also_convert = Boolean(value); persist(); render(); return;
+    case "also_convert": e.alsoConvert = Boolean(value); render(); return;
     case "keep_size":
       if (e.info.kind === "image") {
         o.image_width = value ? null : e.info.width ?? 1;
@@ -535,6 +663,8 @@ function fieldInput(input: HTMLInputElement | HTMLSelectElement, commit: boolean
       if (o.lock_aspect && e.info.width && e.info.height) o.image_width = Math.max(1, Math.round(o.image_height * e.info.width / e.info.height));
       break;
     case "format": o.format = String(value); break;
+    case "conflict": o.conflict = value ? value as Settings["conflict"] : null; break;
+    case "custom_suffix": o.custom_suffix = String(value); break;
     case "lock_aspect": case "keep_metadata": case "mute": case "audio_copy":
     case "cleanup_json": case "package_text": case "strip_rust_comments": {
       const target = o as unknown as Record<string, unknown>; target[field] = Boolean(value); break;
@@ -542,7 +672,7 @@ function fieldInput(input: HTMLInputElement | HTMLSelectElement, commit: boolean
     case "max_width": case "fps": case "audio_bitrate": case "audio_channels": case "trim_start": case "trim_end": o[field] = Number(value); break;
     default: return;
   }
-  saveOptions(); requestEstimate();
+   requestEstimate();
   if (commit) render();
 }
 root.addEventListener("click", event => {
@@ -554,6 +684,13 @@ root.addEventListener("click", event => {
 });
 root.addEventListener("input", event => {
   const input = event.target;
+  if (input instanceof HTMLInputElement && input.hasAttribute("data-theme-name") && themeDraft) { themeDraft.name = input.value; return; }
+  if (input instanceof HTMLInputElement && input.dataset.themeColor && themeDraft) {
+    themeDraft.colors[input.dataset.themeColor] = input.value;
+    applyTheme({ ...settings, accent: "Default", contrast_lock: false, theme: "custom:__preview",
+      custom_themes: [...settings.custom_themes, { name: "__preview", colors: themeDraft.colors }] }, hidden);
+    return;
+  }
   if (input instanceof HTMLInputElement && input.hasAttribute("data-preset-name")) { presetName = input.value; return; }
   if (input instanceof HTMLInputElement && input.hasAttribute("data-log-filter")) {
     logFilter = input.value;
@@ -571,6 +708,13 @@ root.addEventListener("input", event => {
 });
 root.addEventListener("change", event => {
   const input = event.target;
+  if (input instanceof HTMLInputElement && input.hasAttribute("data-result-index")) {
+    const entry = entries[Number(input.dataset.resultIndex)];
+    if (entry) entry.checked = input.checked;
+    for (const btn of root.querySelectorAll<HTMLButtonElement>('[data-action="resave-selected"], [data-action="compress-selected"]'))
+      btn.disabled = !entries.some(e => e.checked && e.report?.output);
+    return;
+  }
   if (input instanceof HTMLInputElement && input.hasAttribute("data-dry-run")) { dryRun = input.checked; return; }
   if (input instanceof HTMLSelectElement && input.hasAttribute("data-preset-index")) { presetIndex = Number(input.value); return; }
   if (input instanceof HTMLInputElement || input instanceof HTMLSelectElement) fieldInput(input, true);
@@ -592,6 +736,7 @@ async function init(): Promise<void> {
   await listen<{ mode: "compress" | "convert"; paths: string[] }>("open-action", async e => {
     page = "workspace"; settings.mode.convert_only = e.payload.mode === "convert";
     if (settings.mode.convert_only) for (const entry of entries) chooseConversion(entry);
+    if (!e.payload.paths.length) showToast(t("E_SELECTION"));
     await addPaths(e.payload.paths); render(); requestEstimate(); persist();
   });
   await listen("workspace-hidden", () => {
@@ -601,7 +746,7 @@ async function init(): Promise<void> {
   });
   await listen("workspace-visible", () => { hidden = false; if (selected >= 0) void select(selected); });
   const boot = await invoke<Bootstrap>("bootstrap");
-  settings = boot.settings; messages = boot.messages; languages = boot.languages;
+  settings = boot.settings; messages = boot.messages; languages = boot.languages; language = boot.language; hidden = boot.suspended;
   render(); await addPaths(boot.paths);
 }
 void init().catch(err => { root.textContent = String(err); });

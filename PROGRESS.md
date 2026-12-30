@@ -2,22 +2,20 @@
 
 ## Completed
 
-- Replaced egui with a Tauri 2 shell and an embedded TypeScript/CSS frontend. The workspace has a unified drop/browse card, immediate per-file controls, quality and size estimates, conversion toggle, queue filtering and batch progress.
-- Added complete dark, light, contrast, Nord and amber themes, accent and density settings, live English/Polish switching, and advanced settings for shortcuts, presets, diagnostics and logs.
-- Kept Rust processing, atomic output, compatibility checks, queue controls, reports, tray integration and selection fallback. Added image dimensions, video controls, window geometry persistence and an optional local data directory.
-- Changed `frontend/`, `src/`, `locales/`, `tests/pipeline.rs`, `Cargo.toml`, `Cargo.lock`, `build.rs`, Tauri configuration and capabilities, npm configuration, icons, scripts, README and ignore rules.
+- System locale detection now resolves to a supported language or English, with live switching.
+- Expanded the theme engine with full-surface palettes, explicit accents, optional contrast locking, custom color editing, backgrounds, and glass controls. Eco and hidden windows disable blur.
+- Added per-file conflict settings, custom suffixes and incrementing names, binary/decimal units, read-only output folder selection, and warning toasts with error copying.
+- Completed outputs can be saved again or selected for a fresh Compress run. Processing choices reset for each new file and session.
+- Corrected false image warnings, added PNG quality reduction and metadata retention, and updated quality estimates. Output folders use the OS folder handler.
+- Changed Rust processing, storage, desktop integration and i18n modules, frontend theme/workspace files, translations, tests and README.
 
 ## Verification
 
-- Windows Node 24, npm 11, Tauri CLI 2.13, Rust/Cargo and WebView2 were available.
-- `npm run build` and `cargo check --offline` passed.
-- `cargo test --offline` passed 16 tests, including the FFmpeg remux integration test.
-- `cargo build --offline --features custom-protocol` and `npm run tauri -- build --debug --no-bundle` passed for the embedded Windows application.
-- The embedded Windows app was visually checked for file selection, inline options and theme switching.
+- Windows `npm run build`, `cargo check --offline`, `cargo test --offline` and `cargo build --offline --features custom-protocol` passed. Tests: 23 passed.
+- Visually checked the Windows settings, custom theme editor, and explicit blue accent on High Contrast.
 
-## Known issues and next step
+## Remaining issues and next step
 
-- Global shortcut libraries do not distinguish left and right Shift. Explorer selection depends on the foreground Explorer window; other managers use clipboard, drag/drop or CLI fallback.
-- Tray interaction, startup registration and non-Windows builds still need platform-specific manual verification. The system webview retains its baseline memory while hidden.
-- Size estimates are approximate. Pause applies between files, and the worker memory ceiling is an estimate. Video codec availability depends on the local FFmpeg installation.
-- Next step: run `npm run tauri -- build` on each target platform, then verify tray, shortcuts and selection in an interactive desktop session.
+- File-manager selection APIs vary by desktop. Windows Explorer selection and clipboard fallback are available. Third-party managers may require copying files first.
+- Quality estimates remain approximate. Video codecs depend on the local FFmpeg installation.
+- Next step: manually verify tray hotkeys and output-folder opening with a configured third-party file manager on each target OS.

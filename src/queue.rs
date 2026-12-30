@@ -17,6 +17,7 @@ pub struct Job {
     pub path: PathBuf,
     pub options: Options,
     pub relative_dir: PathBuf,
+    pub mode: Option<Mode>,
 }
 pub enum Event {
     Started(usize),
@@ -97,7 +98,7 @@ pub fn start(
                     match engine::process_with_progress(
                         &job.path,
                         &job.options,
-                        mode,
+                        job.mode.unwrap_or(mode),
                         &settings,
                         &c.cancel,
                         dry_run,

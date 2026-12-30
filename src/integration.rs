@@ -8,16 +8,43 @@ fn command_paths(command: &mut Command) -> Vec<PathBuf> {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .filter(|p| p.exists())
-                .collect()
-        })
+        .map(|o| parse_clipboard_paths(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default()
+}
+pub fn parse_clipboard_paths(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "copy" && *s != "cut" && !s.starts_with('#'))
+        .filter_map(|line| {
+            let decoded = if let Some(uri) = line.strip_prefix("file://") {
+                let uri = uri.strip_prefix("localhost").unwrap_or(uri);
+                let mut bytes = Vec::new();
+                let mut iter = uri.bytes().peekable();
+                while let Some(b) = iter.next() {
+                    if b == b'%' {
+                        let a = char::from(iter.next()?).to_digit(16)?;
+                        let c = char::from(iter.next()?).to_digit(16)?;
+                        bytes.push((a * 16 + c) as u8);
+                    } else {
+                        bytes.push(b);
+                    }
+                }
+                String::from_utf8(bytes).ok()?
+            } else {
+                line.to_owned()
+            };
+            #[cfg(windows)]
+            let decoded = if decoded.as_bytes().get(0) == Some(&b'/')
+                && decoded.as_bytes().get(2) == Some(&b':')
+            {
+                decoded[1..].to_owned()
+            } else {
+                decoded
+            };
+            let path = PathBuf::from(decoded);
+            path.exists().then_some(path)
+        })
+        .collect()
 }
 pub fn clipboard_files() -> Vec<PathBuf> {
     #[cfg(windows)]
@@ -31,11 +58,58 @@ pub fn clipboard_files() -> Vec<PathBuf> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let mut paths = command_paths(Command::new("wl-paste").arg("--no-newline"));
+        let mut paths = command_paths(Command::new("wl-paste").args([
+            "--no-newline",
+            "--type",
+            "text/uri-list",
+        ]));
         if paths.is_empty() {
-            paths = command_paths(Command::new("xclip").args(["-selection", "clipboard", "-o"]));
+            paths = command_paths(Command::new("wl-paste").args([
+                "--no-newline",
+                "--type",
+                "x-special/gnome-copied-files",
+            ]));
+        }
+        if paths.is_empty() {
+            paths = command_paths(Command::new("xclip").args([
+                "-selection",
+                "clipboard",
+                "-t",
+                "text/uri-list",
+                "-o",
+            ]));
+        }
+        if paths.is_empty() {
+            paths = command_paths(Command::new("xclip").args([
+                "-selection",
+                "clipboard",
+                "-t",
+                "x-special/gnome-copied-files",
+                "-o",
+            ]));
         }
         paths
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn file_uri_clipboard() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a b.txt");
+        std::fs::write(&path, "x")?;
+        let normalized = path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        let uri = if cfg!(windows) {
+            format!("file:///{normalized}")
+        } else {
+            format!("file://{normalized}")
+        };
+        assert_eq!(parse_clipboard_paths(&format!("copy\n{uri}")), vec![path]);
+        Ok(())
     }
 }
 pub fn selected_files() -> Vec<PathBuf> {
@@ -57,14 +131,60 @@ pub fn selected_files() -> Vec<PathBuf> {
     clipboard_files()
 }
 pub fn open_folder(path: &Path) -> std::io::Result<()> {
+    if !path.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Output directory not found",
+        ));
+    }
     #[cfg(windows)]
-    let mut cmd = Command::new("explorer");
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if result as isize <= 32 {
+            return Err(std::io::Error::other(format!(
+                "Folder handler failed ({})",
+                result as isize
+            )));
+        }
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     let mut cmd = Command::new("open");
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = Command::new("xdg-open");
-    cmd.arg(path).spawn()?;
-    Ok(())
+    let mut cmd = if std::process::Command::new("gio")
+        .arg("version")
+        .output()
+        .is_ok()
+    {
+        let mut command = Command::new("gio");
+        command.arg("open");
+        command
+    } else {
+        Command::new("xdg-open")
+    };
+    #[cfg(unix)]
+    {
+        let output = cmd.arg(path).output()?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ))
+        }
+    }
 }
 pub fn copy_text(text: &str) -> std::io::Result<()> {
     use std::io::Write;

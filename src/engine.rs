@@ -154,6 +154,38 @@ fn jpeg_metadata(original: &[u8], encoded: Vec<u8>) -> Vec<u8> {
     result.extend_from_slice(&encoded[2..]);
     result
 }
+fn png_metadata(original: &[u8], encoded: Vec<u8>) -> Vec<u8> {
+    const SIGNATURE: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10];
+    if !original.starts_with(SIGNATURE) || !encoded.starts_with(SIGNATURE) || encoded.len() < 33 {
+        return encoded;
+    }
+    let mut chunks = Vec::new();
+    let mut pos = 8usize;
+    while let Some(header) = original.get(pos..pos.saturating_add(8)) {
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let Some(end) = pos.checked_add(len).and_then(|n| n.checked_add(12)) else {
+            break;
+        };
+        let Some(chunk) = original.get(pos..end) else {
+            break;
+        };
+        if matches!(
+            &header[4..8],
+            b"eXIf" | b"iCCP" | b"tEXt" | b"zTXt" | b"iTXt"
+        ) {
+            chunks.extend_from_slice(chunk);
+        }
+        pos = end;
+    }
+    if chunks.is_empty() {
+        return encoded;
+    }
+    let mut result = Vec::with_capacity(encoded.len() + chunks.len());
+    result.extend_from_slice(&encoded[..33]);
+    result.extend_from_slice(&chunks);
+    result.extend_from_slice(&encoded[33..]);
+    result
+}
 fn encode_image(image: &DynamicImage, format: &str, quality: u8) -> Result<Vec<u8>, AppError> {
     let mut data = Vec::new();
     let err = |e: image::ImageError| AppError::new("E_PROCESS", e);
@@ -227,12 +259,24 @@ fn image_bytes(
     } else {
         options.quality.clamp(1, 100)
     };
+    if mode != Mode::Convert && q_start < 100 && matches!(format, "png" | "webp") {
+        let step = 1 + (100 - q_start) / 5;
+        let mut pixels = img.to_rgba8();
+        for pixel in pixels.pixels_mut() {
+            for channel in &mut pixel.0[..3] {
+                *channel = ((*channel as u16 / step as u16) * step as u16) as u8;
+            }
+        }
+        img = DynamicImage::ImageRgba8(pixels);
+    }
     for scale in 0..8 {
         let mut q = q_start;
         loop {
             let mut bytes = encode_image(&img, format, q)?;
             if options.keep_metadata && matches!(format, "jpg" | "jpeg") {
                 bytes = jpeg_metadata(input, bytes);
+            } else if options.keep_metadata && format == "png" {
+                bytes = png_metadata(input, bytes);
             }
             if best.is_empty() || bytes.len() < best.len() {
                 best = bytes.clone();
@@ -242,10 +286,10 @@ fn image_bytes(
                 met = true;
                 break;
             }
-            if mode == Mode::Convert || !matches!(format, "jpg" | "jpeg") || q <= 45 {
+            if mode == Mode::Convert || !matches!(format, "jpg" | "jpeg") || q <= 1 {
                 break;
             }
-            q = q.saturating_sub(5).max(45);
+            q = q.saturating_sub(5).max(1);
         }
         if met
             || mode == Mode::Convert
@@ -268,6 +312,43 @@ fn image_bytes(
             "Size target could not be reached within quality limits".into()
         },
     ))
+}
+fn has_image_metadata(bytes: &[u8], extension: &str) -> bool {
+    if extension == "png" {
+        let mut pos = 8usize;
+        while let Some(header) = bytes.get(pos..pos.saturating_add(8)) {
+            let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+            if matches!(
+                &header[4..8],
+                b"eXIf" | b"iCCP" | b"tEXt" | b"zTXt" | b"iTXt"
+            ) {
+                return true;
+            }
+            let Some(next) = pos.checked_add(len).and_then(|n| n.checked_add(12)) else {
+                break;
+            };
+            if next <= pos {
+                break;
+            }
+            pos = next;
+        }
+    } else if matches!(extension, "jpg" | "jpeg") {
+        let mut pos = 2usize;
+        while let Some(header) = bytes.get(pos..pos.saturating_add(4)) {
+            if header[0] != 0xff || matches!(header[1], 0xda | 0xd9) {
+                break;
+            }
+            if matches!(header[1], 0xe1 | 0xe2) {
+                return true;
+            }
+            let len = u16::from_be_bytes([header[2], header[3]]) as usize;
+            if len < 2 {
+                break;
+            }
+            pos = pos.saturating_add(2 + len);
+        }
+    }
+    false
 }
 fn video(
     input: &Path,
@@ -472,7 +553,12 @@ pub fn process_with_progress(
     } else {
         settings.output.clone()
     };
-    let out = storage::output_path(input, &dir, &format, &settings.conflict)?;
+    let conflict = options.conflict.as_ref().unwrap_or(&settings.conflict);
+    let suffix = options
+        .custom_suffix
+        .as_deref()
+        .unwrap_or(&settings.custom_suffix);
+    let out = storage::output_path_with_suffix(input, &dir, &format, conflict, suffix)?;
     let mut row = ReportRow {
         input: input.to_owned(),
         output: out.clone(),
@@ -489,7 +575,8 @@ pub fn process_with_progress(
         return Err(AppError::new("E_IO", "Output is the input"));
     }
     if dry_run {
-        row.status = "Warning".into();
+        row.status = "Done".into();
+        row.output = None;
         row.message = "Dry run".into();
         return Ok(row);
     }
@@ -519,11 +606,7 @@ pub fn process_with_progress(
             .finish()
             .map_err(|e| AppError::new("E_PROCESS", e))?
             .into_inner();
-        storage::atomic_write(
-            &out,
-            &bytes,
-            matches!(settings.conflict, model::Conflict::Overwrite),
-        )?;
+        storage::atomic_write(&out, &bytes, matches!(conflict, model::Conflict::Overwrite))?;
     } else {
         match model::kind(input) {
             Kind::Image => {
@@ -553,13 +636,22 @@ pub fn process_with_progress(
                     encoded = bytes.clone();
                     warning.clear();
                 }
-                if options.keep_metadata && !matches!(format.as_str(), "jpg" | "jpeg") {
+                let unchanged = encoded == bytes;
+                let source_format = model::extension(input);
+                let metadata_copied = (matches!(format.as_str(), "jpg" | "jpeg")
+                    && matches!(source_format.as_str(), "jpg" | "jpeg"))
+                    || (format == "png" && source_format == "png");
+                if options.keep_metadata
+                    && !unchanged
+                    && !metadata_copied
+                    && has_image_metadata(&bytes, &model::extension(input))
+                {
                     warning.push_str(" Image metadata is not retained by this encoder.");
                 }
                 storage::atomic_write(
                     &out,
                     &encoded,
-                    matches!(settings.conflict, model::Conflict::Overwrite),
+                    matches!(conflict, model::Conflict::Overwrite),
                 )?;
             }
             Kind::Video => {
@@ -576,7 +668,7 @@ pub fn process_with_progress(
                     progress,
                 )?;
                 temp.as_file().sync_all()?;
-                if matches!(settings.conflict, model::Conflict::Overwrite) {
+                if matches!(conflict, model::Conflict::Overwrite) {
                     temp.persist(&out).map_err(|e| AppError::from(e.error))?;
                 } else {
                     temp.persist_noclobber(&out)
@@ -592,7 +684,7 @@ pub fn process_with_progress(
                 storage::atomic_write(
                     &out,
                     cleaned.as_bytes(),
-                    matches!(settings.conflict, model::Conflict::Overwrite),
+                    matches!(conflict, model::Conflict::Overwrite),
                 )?;
             }
             Kind::Json if options.cleanup_json && mode != Mode::Convert => {
@@ -601,7 +693,15 @@ pub fn process_with_progress(
                 storage::atomic_write(
                     &out,
                     compact.as_bytes(),
-                    matches!(settings.conflict, model::Conflict::Overwrite),
+                    matches!(conflict, model::Conflict::Overwrite),
+                )?;
+            }
+            Kind::Text | Kind::Json if mode == Mode::Compress => {
+                let bytes = fs::read(input)?;
+                storage::atomic_write(
+                    &out,
+                    &bytes,
+                    matches!(conflict, model::Conflict::Overwrite),
                 )?;
             }
             _ => {
@@ -618,8 +718,8 @@ pub fn process_with_progress(
             warning.push_str(" Output exceeds the requested size.");
         }
     }
-    if mode == Mode::Compress && row.after >= before {
-        warning.push_str(" Output is not smaller than the original.");
+    if mode == Mode::Compress && row.after > before {
+        warning.push_str(" Output is larger than the original.");
     }
     row.status = if warning.is_empty() {
         "Done"

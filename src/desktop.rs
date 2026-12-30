@@ -229,11 +229,12 @@ pub fn bootstrap(state: State<'_, AppState>) -> Value {
         .skip(1)
         .filter(|a| a != "--background")
         .collect::<Vec<_>>();
-    json!({ "settings": config, "messages": tr.messages(), "languages": Translator::languages().collect::<Vec<_>>(), "paths": paths })
+    json!({ "settings": config, "messages": tr.messages(), "language": tr.language(), "suspended": state.suspended.load(Ordering::Relaxed), "languages": Translator::languages().collect::<Vec<_>>(), "paths": paths })
 }
 #[tauri::command]
 pub fn translations(language: String) -> Value {
-    json!(Translator::new(&language).messages())
+    let tr = Translator::new(&language);
+    json!({ "messages": tr.messages(), "language": tr.language() })
 }
 #[tauri::command]
 pub fn update_settings(
@@ -241,6 +242,10 @@ pub fn update_settings(
     state: State<'_, AppState>,
     config: Settings,
 ) -> Result<(), String> {
+    prexx::model::validate_themes(&config.custom_themes).map_err(str::to_owned)?;
+    if !matches!(config.size_system.as_str(), "Binary" | "Decimal") {
+        return Err("E_UNITS".into());
+    }
     let previous = settings(&state);
     if previous.compress_key != config.compress_key || previous.convert_key != config.convert_key {
         register_keys(&app, &state, &config)?;
@@ -339,6 +344,7 @@ pub struct UiJob {
     path: PathBuf,
     options: Options,
     relative_dir: PathBuf,
+    mode: Option<Mode>,
 }
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -379,6 +385,7 @@ pub fn start_batch(
             path: j.path,
             options: j.options,
             relative_dir: j.relative_dir,
+            mode: j.mode,
         })
         .collect();
     let (control, rx) = queue::start(jobs, mode, settings(&state), dry_run);
@@ -440,7 +447,11 @@ pub fn window_action(app: AppHandle, action: String) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 #[tauri::command]
-pub async fn export_report(rows: Vec<storage::ReportRow>) -> Result<bool, String> {
+pub async fn export_report(
+    state: State<'_, AppState>,
+    rows: Vec<storage::ReportRow>,
+) -> Result<bool, String> {
+    let system = settings(&state).size_system;
     tauri::async_runtime::spawn_blocking(move || {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("JSON", &["json"])
@@ -450,8 +461,8 @@ pub async fn export_report(rows: Vec<storage::ReportRow>) -> Result<bool, String
         else {
             return Ok(false);
         };
-        let data =
-            storage::report(&rows, &prexx::model::extension(&path)).map_err(|e| e.to_string())?;
+        let data = storage::report_in_units(&rows, &prexx::model::extension(&path), &system)
+            .map_err(|e| e.to_string())?;
         storage::atomic_write(&path, &data, true).map_err(|e| e.to_string())?;
         Ok(true)
     })
@@ -460,13 +471,71 @@ pub async fn export_report(rows: Vec<storage::ReportRow>) -> Result<bool, String
 }
 #[tauri::command]
 pub fn open_folder(path: PathBuf) -> Result<(), String> {
-    integration::open_folder(&path).map_err(|e| e.to_string())
+    let dir = if path.is_dir() {
+        Some(path.as_path())
+    } else {
+        path.parent()
+    };
+    let dir = dir.ok_or("E_OPEN")?;
+    integration::open_folder(dir).map_err(|e| format!("E_OPEN: {e}"))
 }
 #[tauri::command]
-pub fn copy_report(rows: Vec<storage::ReportRow>) -> Result<(), String> {
-    let data = storage::report(&rows, "md").map_err(|e| e.to_string())?;
+pub async fn resave_outputs(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+            return Ok(Vec::new());
+        };
+        let mut saved = Vec::new();
+        for path in paths {
+            let name = path.file_name().ok_or("E_RESAVE")?;
+            let mut dest = dir.join(name);
+            for n in 1..=100_000 {
+                if !dest.exists() {
+                    break;
+                }
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .ok_or("E_RESAVE")?;
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                dest = dir.join(if ext.is_empty() {
+                    format!("{stem}_{n}")
+                } else {
+                    format!("{stem}_{n}.{ext}")
+                });
+            }
+            let mut source = std::fs::File::open(&path).map_err(|e| format!("E_RESAVE: {e}"))?;
+            let mut temp =
+                tempfile::NamedTempFile::new_in(&dir).map_err(|e| format!("E_RESAVE: {e}"))?;
+            std::io::copy(&mut source, &mut temp).map_err(|e| format!("E_RESAVE: {e}"))?;
+            temp.as_file()
+                .sync_all()
+                .map_err(|e| format!("E_RESAVE: {e}"))?;
+            temp.persist_noclobber(&dest)
+                .map_err(|e| format!("E_RESAVE: {}", e.error))?;
+            saved.push(dest);
+        }
+        Ok(saved)
+    })
+    .await
+    .map_err(|e| format!("E_RESAVE: {e}"))?
+}
+#[tauri::command]
+pub fn copy_report(
+    state: State<'_, AppState>,
+    rows: Vec<storage::ReportRow>,
+) -> Result<(), String> {
+    let data = storage::report_in_units(&rows, "md", &settings(&state).size_system)
+        .map_err(|e| e.to_string())?;
     let text = String::from_utf8(data).map_err(|e| e.to_string())?;
     integration::copy_text(&text).map_err(|e| e.to_string())
+}
+#[tauri::command]
+pub fn copy_text(text: String) -> Result<(), String> {
+    integration::copy_text(&text).map_err(|e| format!("E_CLIPBOARD: {e}"))
 }
 #[tauri::command]
 pub async fn paste_files() -> Result<Vec<PathBuf>, String> {
