@@ -88,5 +88,12 @@
   "E_REQUEUE": "Nie udało się dodać zaznaczonego wyniku do kolejki.",
   "E_CLIPBOARD": "Nie udało się skopiować błędu do schowka.",
   "E_UNITS": "Nieprawidłowe jednostki rozmiaru.",
-  "E_SELECTION": "Nie znaleziono plików. Skopiuj je w menedżerze plików i wybierz Wklej pliki."
+  "E_SELECTION": "Nie znaleziono plików. Skopiuj je w menedżerze plików i wybierz Wklej pliki.",
+  "mesh": "Siatka gradientów",
+  "aurora": "Zorza",
+  "wallpaper": "Tapeta",
+  "download_again_all": "Pobierz ponownie wszystkie",
+  "download_again_selected": "Pobierz ponownie zaznaczone",
+  "outputs_copied": "Zapisano kopie wyników",
+  "E_COLOR": "Podaj poprawny kolor HEX lub wartości RGB od 0 do 255."
 }

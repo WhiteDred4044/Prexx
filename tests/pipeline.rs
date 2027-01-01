@@ -266,3 +266,71 @@ fn invalid_input_leaves_original_unchanged() -> Result<(), Box<dyn std::error::E
     assert_eq!(fs::read_to_string(input)?, "{broken}");
     Ok(())
 }
+
+#[test]
+fn image_prediction_matches_encoded_output_and_progress() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("texture.png");
+    let image = image::RgbImage::from_fn(160, 120, |x, y| {
+        image::Rgb([
+            ((x * 17 + y * 31) % 256) as u8,
+            ((x * 43 + y * 7) % 256) as u8,
+            ((x * 11 + y * 53) % 256) as u8,
+        ])
+    });
+    image.save(&input)?;
+    let settings = Settings {
+        output: dir.path().join("out"),
+        ..Settings::default()
+    };
+    let options = Options {
+        quality: 60,
+        ..Options::default()
+    };
+    let predicted = prexx::workspace::estimate(&input, &options)?;
+    let mut stages = Vec::new();
+    let row = engine::process_with_progress(
+        &input,
+        &options,
+        Mode::Compress,
+        &settings,
+        &Arc::new(AtomicBool::new(false)),
+        false,
+        &mut |p| stages.push(p),
+    )?;
+    assert_eq!(predicted.output, row.after);
+    assert_eq!(row.status, "Done");
+    assert!(stages.len() > 5);
+    assert!(stages.windows(2).all(|p| p[0] <= p[1]));
+    assert_eq!(stages.last().copied(), Some(1.0));
+    Ok(())
+}
+
+#[test]
+fn converted_image_prediction_uses_requested_format() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("sample.png");
+    image::RgbImage::from_pixel(100, 70, image::Rgb([30, 60, 90])).save(&input)?;
+    let settings = Settings {
+        output: dir.path().join("out"),
+        ..Settings::default()
+    };
+    let options = Options {
+        quality: 80,
+        format: "jpg".into(),
+        ..Options::default()
+    };
+    let prediction = prexx::workspace::estimate_mode(&input, &options, Mode::CompressConvert)?;
+    let row = engine::process(
+        &input,
+        &options,
+        Mode::CompressConvert,
+        &settings,
+        &Arc::new(AtomicBool::new(false)),
+        false,
+    )?;
+    assert_eq!(prediction.output, row.after);
+    assert_eq!(row.status, "Done");
+    Ok(())
+}

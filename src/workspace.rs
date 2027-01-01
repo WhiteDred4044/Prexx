@@ -1,6 +1,6 @@
 use crate::{
     engine,
-    model::{self, Kind, Options, Settings, Target},
+    model::{self, Kind, Mode, Options, Settings, Target},
     storage::AppError,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -125,6 +125,9 @@ pub struct Estimate {
     pub suggested_quality: u8,
 }
 pub fn estimate(path: &Path, options: &Options) -> Result<Estimate, AppError> {
+    estimate_mode(path, options, Mode::Compress)
+}
+pub fn estimate_mode(path: &Path, options: &Options, mode: Mode) -> Result<Estimate, AppError> {
     let original = std::fs::metadata(path)?.len();
     let q = f64::from(options.quality.clamp(1, 100)) / 100.0;
     let mut ratio = match model::kind(path) {
@@ -148,16 +151,21 @@ pub fn estimate(path: &Path, options: &Options) -> Result<Estimate, AppError> {
             }
         }
     }
-    let output = (original as f64 * ratio).round() as u64;
+    let output = if model::kind(path) == Kind::Image && model::extension(path) != "gif" {
+        engine::predict_image(path, options, mode)?
+    } else {
+        (original as f64 * ratio).round() as u64
+    };
     let mut suggested_quality = options.quality;
     if options.target == Target::Cap {
         if let Some(cap) = model::target_bytes(original, options)
             .map_err(|c| AppError::new(c, "Invalid target"))?
         {
-            if original > 0 {
-                suggested_quality = (100.0 * (cap as f64 / original as f64).sqrt())
-                    .round()
-                    .clamp(1.0, 100.0) as u8;
+            if output > 0 {
+                suggested_quality = (f64::from(options.quality)
+                    * (cap as f64 / output as f64).sqrt())
+                .round()
+                .clamp(1.0, 100.0) as u8;
             }
         }
     }

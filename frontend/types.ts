@@ -35,11 +35,11 @@ export interface Entry {
   progress: number; rate: number; report?: Report;
   alsoConvert: boolean; checked?: boolean;
 }
-export interface Bootstrap { settings: Settings; messages: Record<string, string>; language: string; suspended: boolean; languages: string[]; paths: string[] }
+export interface Bootstrap { settings: Settings; messages: Record<string, string>; language: string; suspended: boolean; languages: string[]; paths: string[]; shortcut_error?: string | null }
 export interface Estimate { original: number; output: number; saved: number; suggested_quality: number }
 export type BatchEvent =
   | { type: "started"; index: number }
-  | { type: "progress"; index: number; fraction: number; rate: number }
+  | { type: "progress"; index: number; fraction: number; rate: number; overall: number }
   | { type: "finished"; index: number; row: Report }
   | { type: "failed"; index: number; error: string }
   | { type: "complete" };

@@ -21,7 +21,7 @@ pub struct Job {
 }
 pub enum Event {
     Started(usize),
-    Progress(usize, f64, f64),
+    Progress(usize, f64, f64, f64),
     Finished(usize, ReportRow),
     Failed(usize, String),
     Complete,
@@ -63,6 +63,17 @@ pub fn start(
     let _ = crate::storage::log("INFO", &format!("Batch started with {} files", jobs.len()));
     let control = Control::default();
     let (tx, rx) = mpsc::channel();
+    let weights: Vec<f64> = jobs
+        .iter()
+        .map(|j| {
+            std::fs::metadata(&j.path)
+                .map(|m| m.len().max(1) as f64)
+                .unwrap_or(1.0)
+        })
+        .collect();
+    let total_weight = weights.iter().sum::<f64>().max(1.0);
+    let fractions = Arc::new(Mutex::new(vec![0.0_f64; jobs.len()]));
+    let weights = Arc::new(weights);
     let shared = Arc::new(Mutex::new(
         jobs.into_iter().enumerate().collect::<VecDeque<_>>(),
     ));
@@ -76,6 +87,8 @@ pub fn start(
         for _ in 0..workers {
             let (queue, tx, c, settings) =
                 (shared.clone(), tx.clone(), c.clone(), settings.clone());
+            let fractions = fractions.clone();
+            let weights = weights.clone();
             handles.push(std::thread::spawn(move || {
                 while c.ready() {
                     let job = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
@@ -89,11 +102,25 @@ pub fn start(
                     if settings.preserve_tree && !settings.output.as_os_str().is_empty() {
                         settings.output.push(&job.relative_dir);
                     }
+                    let mut last = 0.0_f64;
                     let mut progress = |fraction: f64| {
+                        let fraction = fraction.clamp(last, 1.0);
+                        if fraction < 1.0 && fraction - last < 0.005 {
+                            return;
+                        }
+                        last = fraction;
+                        let mut all = fractions.lock().unwrap_or_else(|e| e.into_inner());
+                        all[index] = fraction;
+                        let overall = all
+                            .iter()
+                            .zip(weights.iter())
+                            .map(|(f, w)| f * w)
+                            .sum::<f64>()
+                            / total_weight;
                         let rate = bytes as f64 * fraction
                             / start.elapsed().as_secs_f64().max(0.001)
                             / 1_048_576.0;
-                        let _ = tx.send(Event::Progress(index, fraction, rate));
+                        let _ = tx.send(Event::Progress(index, fraction, rate, overall));
                     };
                     match engine::process_with_progress(
                         &job.path,
@@ -105,9 +132,11 @@ pub fn start(
                         &mut progress,
                     ) {
                         Ok(row) => {
+                            progress(1.0);
                             let _ = tx.send(Event::Finished(index, row));
                         }
                         Err(e) => {
+                            progress(1.0);
                             let _ = crate::storage::log("ERROR", &e.to_string());
                             let _ = tx.send(Event::Failed(index, e.to_string()));
                         }

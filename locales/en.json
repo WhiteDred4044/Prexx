@@ -88,5 +88,12 @@
   "E_REQUEUE": "Could not re-queue the selected output.",
   "E_CLIPBOARD": "Could not copy the error to the clipboard.",
   "E_UNITS": "Invalid size units.",
-  "E_SELECTION": "No files were selected. Copy files in your file manager, then use Paste files."
+  "E_SELECTION": "No files were selected. Copy files in your file manager, then use Paste files.",
+  "mesh": "Mesh",
+  "aurora": "Aurora",
+  "wallpaper": "Wallpaper",
+  "download_again_all": "Download again all",
+  "download_again_selected": "Download again selected",
+  "outputs_copied": "Output copies saved",
+  "E_COLOR": "Enter a valid HEX color or RGB values from 0 to 255."
 }

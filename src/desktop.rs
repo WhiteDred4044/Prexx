@@ -22,6 +22,8 @@ pub struct AppState {
     keys: Mutex<Vec<Shortcut>>,
     quitting: AtomicBool,
     suspended: AtomicBool,
+    hidden_to_tray: AtomicBool,
+    shortcut_error: Mutex<Option<String>>,
 }
 impl AppState {
     pub fn new(settings: Settings) -> Self {
@@ -31,6 +33,8 @@ impl AppState {
             keys: Mutex::new(Vec::new()),
             quitting: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
+            hidden_to_tray: AtomicBool::new(false),
+            shortcut_error: Mutex::new(None),
         }
     }
 }
@@ -56,15 +60,18 @@ fn parse_shortcut(text: &str) -> Result<Shortcut, String> {
     normalized.parse::<Shortcut>().map_err(|e| e.to_string())
 }
 fn show(app: &AppHandle) {
-    app.state::<AppState>()
-        .suspended
-        .store(false, Ordering::Relaxed);
+    let state = app.state::<AppState>();
+    state.hidden_to_tray.store(false, Ordering::Relaxed);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
-        let _ = window.unminimize();
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
         let _ = window.set_focus();
     }
-    let _ = app.emit("workspace-visible", ());
+    if state.suspended.swap(false, Ordering::Relaxed) {
+        let _ = app.emit("workspace-visible", ());
+    }
 }
 fn register_keys(app: &AppHandle, state: &AppState, config: &Settings) -> Result<(), String> {
     let keys = [
@@ -85,10 +92,11 @@ fn register_keys(app: &AppHandle, state: &AppState, config: &Settings) -> Result
                 if event.state != ShortcutState::Pressed {
                     return;
                 }
+                let hwnd = integration::foreground_window();
                 let app = app.clone();
+                show(&app);
                 std::thread::spawn(move || {
-                    let paths = integration::selected_files();
-                    show(&app);
+                    let paths = integration::selected_files_for(hwnd);
                     let _ = app.emit("open-action", json!({ "mode": mode, "paths": paths }));
                 });
             })
@@ -132,6 +140,10 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Err(e) = register_keys(app, &state, &config) {
         let _ = storage::log("WARN", &e);
+        *state
+            .shortcut_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(e);
     }
     let tray = tauri::tray::TrayIconBuilder::with_id("prexx")
         .icon(tauri::image::Image::from_bytes(include_bytes!(
@@ -148,6 +160,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     tray.set_visible(config.tray)?;
     if config.tray && std::env::args().any(|a| a == "--background") {
         state.suspended.store(true, Ordering::Relaxed);
+        state.hidden_to_tray.store(true, Ordering::Relaxed);
         if let Some(window) = app.get_webview_window("main") {
             window.hide()?;
         }
@@ -179,6 +192,7 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
                 state.quitting.load(Ordering::Relaxed),
             );
             if transition == prexx::model::Background::Tray {
+                state.hidden_to_tray.store(true, Ordering::Relaxed);
                 state.suspended.store(true, Ordering::Relaxed);
                 let _ = window.emit("workspace-hidden", ());
                 let _ = window.hide();
@@ -192,11 +206,16 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
             }
             let config = settings(&state);
             if config.tray && config.minimize_to_tray {
+                state.hidden_to_tray.store(true, Ordering::Relaxed);
                 let _ = window.hide();
-                let _ = window.unminimize();
             }
         }
-        WindowEvent::Focused(true) if state.suspended.swap(false, Ordering::Relaxed) => {
+        WindowEvent::Focused(true) | WindowEvent::Resized(_)
+            if !state.hidden_to_tray.load(Ordering::Relaxed)
+                && !window.is_minimized().unwrap_or(false)
+                && window.is_visible().unwrap_or(false)
+                && state.suspended.swap(false, Ordering::Relaxed) =>
+        {
             let _ = window.emit("workspace-visible", ());
         }
         WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
@@ -229,7 +248,7 @@ pub fn bootstrap(state: State<'_, AppState>) -> Value {
         .skip(1)
         .filter(|a| a != "--background")
         .collect::<Vec<_>>();
-    json!({ "settings": config, "messages": tr.messages(), "language": tr.language(), "suspended": state.suspended.load(Ordering::Relaxed), "languages": Translator::languages().collect::<Vec<_>>(), "paths": paths })
+    json!({ "settings": config, "messages": tr.messages(), "language": tr.language(), "suspended": state.suspended.load(Ordering::Relaxed), "shortcut_error": *state.shortcut_error.lock().unwrap_or_else(|e| e.into_inner()), "languages": Translator::languages().collect::<Vec<_>>(), "paths": paths })
 }
 #[tauri::command]
 pub fn translations(language: String) -> Value {
@@ -248,7 +267,11 @@ pub fn update_settings(
     }
     let previous = settings(&state);
     if previous.compress_key != config.compress_key || previous.convert_key != config.convert_key {
-        register_keys(&app, &state, &config)?;
+        register_keys(&app, &state, &config).map_err(|e| format!("E_SHORTCUT: {e}"))?;
+        *state
+            .shortcut_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
     #[cfg(windows)]
     if previous.start_with_os != config.start_with_os {
@@ -332,9 +355,14 @@ pub async fn inspect_file(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-pub async fn estimate(path: PathBuf, options: Options) -> Result<workspace::Estimate, String> {
+pub async fn estimate(
+    path: PathBuf,
+    options: Options,
+    mode: Option<Mode>,
+) -> Result<workspace::Estimate, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        workspace::estimate(&path, &options).map_err(|e| e.to_string())
+        workspace::estimate_mode(&path, &options, mode.unwrap_or(Mode::Compress))
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -356,6 +384,7 @@ enum BatchEvent {
         index: usize,
         fraction: f64,
         rate: f64,
+        overall: f64,
     },
     Finished {
         index: usize,
@@ -394,10 +423,11 @@ pub fn start_batch(
         while let Ok(event) = rx.recv() {
             let payload = match event {
                 queue::Event::Started(index) => BatchEvent::Started { index },
-                queue::Event::Progress(index, fraction, rate) => BatchEvent::Progress {
+                queue::Event::Progress(index, fraction, rate, overall) => BatchEvent::Progress {
                     index,
                     fraction,
                     rate,
+                    overall,
                 },
                 queue::Event::Finished(index, row) => BatchEvent::Finished { index, row },
                 queue::Event::Failed(index, error) => BatchEvent::Failed { index, error },
@@ -556,7 +586,7 @@ pub async fn diagnostics(state: State<'_, AppState>, paths: Vec<PathBuf>) -> Res
             };
             let found = prexx::engine::find_tool(name, &override_path);
             let version = found.as_ref().and_then(|path| {
-                std::process::Command::new(path).arg("-version").output().ok()
+                integration::background_command(path).arg("-version").output().ok()
             }).and_then(|out| String::from_utf8_lossy(&out.stdout).lines().next().map(str::to_owned));
             tools.push(json!({ "name": name, "path": found, "version": version }));
         }

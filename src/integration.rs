@@ -3,7 +3,22 @@ use std::{
     process::Command,
 };
 
+/// Start helper programs without a console window in Windows release builds.
+pub fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    command
+}
 fn command_paths(command: &mut Command) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
     command
         .output()
         .ok()
@@ -112,12 +127,53 @@ mod tests {
         Ok(())
     }
 }
-pub fn selected_files() -> Vec<PathBuf> {
+/// Capture the foreground window before showing Prexx, so selection is read from the right app.
+pub fn foreground_window() -> usize {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-        let hwnd = unsafe { GetForegroundWindow() } as usize;
-        let script = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $s=New-Object -ComObject Shell.Application; foreach($w in $s.Windows()) {{ if ([long]$w.HWND -eq {hwnd}) {{ $w.Document.SelectedItems() | ForEach-Object {{ $_.Path }} }} }}");
+        return unsafe { GetForegroundWindow() } as usize;
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+pub fn selected_files_for(hwnd: usize) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        // Shell windows expose selected paths directly. Other managers may expose them
+        // through UI Automation selection/value patterns.
+        let script = format!(
+            r#"
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$ErrorActionPreference='SilentlyContinue'
+$paths=@()
+try {{
+  $shell=New-Object -ComObject Shell.Application
+  foreach($w in $shell.Windows()) {{
+    if ([long]$w.HWND -eq {hwnd}) {{ $paths+=@($w.Document.SelectedItems() | ForEach-Object {{ $_.Path }}) }}
+  }}
+}} catch {{}}
+if (!$paths.Count) {{
+  try {{
+    Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+    $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new([long]{hwnd}))
+    $condition=New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.SelectionItemPattern]::IsSelectedProperty, $true)
+    $items=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+    foreach($item in $items) {{
+      $values=@($item.Current.Name)
+      $pattern=$null
+      if ($item.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)) {{ $values+= $pattern.Current.Value }}
+      $pattern=$null
+      if ($item.TryGetCurrentPattern([System.Windows.Automation.LegacyIAccessiblePattern]::Pattern,[ref]$pattern)) {{ $values+= $pattern.Current.Value }}
+      foreach($value in $values) {{ if ($value -and [System.IO.Path]::IsPathRooted($value) -and (Test-Path -LiteralPath $value)) {{ $paths+= $value; break }} }}
+    }}
+  }} catch {{}}
+}}
+$paths | Select-Object -Unique
+"#
+        );
         let paths = command_paths(Command::new("powershell").args([
             "-NoProfile",
             "-NonInteractive",
@@ -128,6 +184,8 @@ pub fn selected_files() -> Vec<PathBuf> {
             return paths;
         }
     }
+    #[cfg(not(windows))]
+    let _ = hwnd;
     clipboard_files()
 }
 pub fn open_folder(path: &Path) -> std::io::Result<()> {
@@ -203,6 +261,11 @@ pub fn copy_text(text: &str) -> std::io::Result<()> {
             command
         }
     };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
     let mut child = command.stdin(Stdio::piped()).spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
         #[cfg(windows)]

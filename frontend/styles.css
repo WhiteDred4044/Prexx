@@ -254,3 +254,44 @@ details[open] summary { border-bottom: 1px solid var(--border); }
   .queue-list { max-height: 220px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::after { transition: none !important; } }
+
+/* Static backgrounds keep the glass effect visible without animation. */
+:root[data-background="mesh"] body, :root[data-glass="on"][data-background="solid"] body {
+  background-color: var(--bg);
+  background-image: radial-gradient(ellipse at 12% 18%, #4678c966, transparent 48%),
+    radial-gradient(ellipse at 82% 30%, #9a55b94d, transparent 45%),
+    radial-gradient(ellipse at 52% 95%, #319c9855, transparent 48%);
+}
+:root[data-background="aurora"] body {
+  background-color: var(--bg);
+  background-image: radial-gradient(ellipse at 15% 15%, #28bcb080, transparent 42%),
+    radial-gradient(ellipse at 70% 8%, #655ac780, transparent 48%),
+    radial-gradient(ellipse at 92% 78%, #c369964d, transparent 40%);
+}
+:root[data-background="wallpaper"] body {
+  background-color: var(--bg);
+  background-image: repeating-linear-gradient(125deg, transparent 0 32px, #ffffff0b 32px 34px),
+    radial-gradient(ellipse at 20% 30%, #547dc36b, transparent 55%),
+    radial-gradient(ellipse at 80% 75%, #8666bd60, transparent 55%);
+}
+:root[data-glass="on"] .drop-card {
+  background: color-mix(in srgb, var(--accent-soft) 75%, transparent);
+  backdrop-filter: blur(var(--glass-blur, 6px));
+}
+.color-field { display: grid; gap: 5px; font-size: 12px; color: var(--muted); font-weight: 600; min-width: 0; }
+.color-main, .rgb-inputs, .rgb-inputs label { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.color-main input[type="color"] { width: 40px; flex: none; }
+.rgb-inputs label { flex: 1; }
+.rgb-inputs input { padding: 4px !important; min-height: 28px !important; }
+.queue-row { cursor: pointer; }
+.queue-row .queue-select { padding-left: 22px; width: calc(100% - 55px); }
+.row-actions { position: absolute; top: 9px; right: 7px; display: flex; gap: 2px; }
+.row-actions .icon-btn { width: 23px; height: 23px; background: transparent; border: 0; }
+.result-check { cursor: pointer; }
+.output-name { color: var(--success) !important; overflow-wrap: anywhere; }
+progress::-webkit-progress-value { transition: width .15s linear; }
+
+.row-progress { margin: 4px 0 0 43px; width: calc(100% - 43px); height: 4px; }
+
+.notice-toast { background: #12392d; border-color: #58c99a; color: #d7ffe9; }
+.notice-toast .toast-mark { background: #58c99a; color: #12392d; }

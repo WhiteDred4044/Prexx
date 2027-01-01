@@ -1,4 +1,5 @@
 use crate::{
+    integration::background_command,
     model::{self, Kind, Mode, Options, Settings},
     storage::{self, AppError, ReportRow},
 };
@@ -13,7 +14,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -55,7 +56,7 @@ pub fn probe(path: &Path, settings: &Settings) -> Result<serde_json::Value, AppE
         .unwrap_or_default();
     let tool =
         find_tool("ffprobe", &override_path).ok_or_else(|| AppError::new("E_TOOL", "ffprobe"))?;
-    let out = Command::new(tool)
+    let out = background_command(tool)
         .args([
             "-v",
             "error",
@@ -186,15 +187,58 @@ fn png_metadata(original: &[u8], encoded: Vec<u8>) -> Vec<u8> {
     result.extend_from_slice(&encoded[33..]);
     result
 }
-fn encode_image(image: &DynamicImage, format: &str, quality: u8) -> Result<Vec<u8>, AppError> {
-    let mut data = Vec::new();
+struct EncodingWriter<'a> {
+    bytes: Vec<u8>,
+    expected: usize,
+    next_update: usize,
+    progress: &'a mut dyn FnMut(f64),
+    start: f64,
+    span: f64,
+}
+impl std::io::Write for EncodingWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.bytes.extend_from_slice(data);
+        if self.bytes.len() >= self.next_update {
+            let fraction = (self.bytes.len() as f64 / self.expected.max(1) as f64).min(0.99);
+            (self.progress)(self.start + self.span * fraction);
+            self.next_update = self
+                .bytes
+                .len()
+                .saturating_add((self.expected / 100).max(4096));
+        }
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn encode_image(
+    image: &DynamicImage,
+    format: &str,
+    quality: u8,
+    progress: &mut dyn FnMut(f64),
+    start: f64,
+    span: f64,
+) -> Result<Vec<u8>, AppError> {
+    let expected = (image.width() as usize)
+        .saturating_mul(image.height() as usize)
+        .saturating_mul(if format == "png" { 2 } else { 1 })
+        .max(1024);
+    let mut writer = EncodingWriter {
+        bytes: Vec::new(),
+        expected,
+        next_update: 0,
+        progress,
+        start,
+        span,
+    };
     let err = |e: image::ImageError| AppError::new("E_PROCESS", e);
     match format {
-        "jpg" | "jpeg" => JpegEncoder::new_with_quality(&mut data, quality)
+        "jpg" | "jpeg" => JpegEncoder::new_with_quality(&mut writer, quality)
             .encode_image(&DynamicImage::ImageRgb8(image.to_rgb8()))
             .map_err(err)?,
         "png" => {
-            PngEncoder::new_with_quality(&mut data, CompressionType::Best, FilterType::Adaptive)
+            PngEncoder::new_with_quality(&mut writer, CompressionType::Best, FilterType::Adaptive)
                 .write_image(
                     image.as_bytes(),
                     image.width(),
@@ -203,27 +247,20 @@ fn encode_image(image: &DynamicImage, format: &str, quality: u8) -> Result<Vec<u
                 )
                 .map_err(err)?
         }
-        "webp" => image
-            .write_to(
-                &mut std::io::Cursor::new(&mut data),
-                image::ImageFormat::WebP,
-            )
-            .map_err(err)?,
-        "bmp" => image
-            .write_to(
-                &mut std::io::Cursor::new(&mut data),
-                image::ImageFormat::Bmp,
-            )
-            .map_err(err)?,
-        "tiff" | "tif" => image
-            .write_to(
-                &mut std::io::Cursor::new(&mut data),
-                image::ImageFormat::Tiff,
-            )
-            .map_err(err)?,
+        "webp" | "bmp" | "tiff" | "tif" => {
+            let kind = match format {
+                "webp" => image::ImageFormat::WebP,
+                "bmp" => image::ImageFormat::Bmp,
+                _ => image::ImageFormat::Tiff,
+            };
+            image
+                .write_to(&mut std::io::Cursor::new(&mut writer.bytes), kind)
+                .map_err(err)?;
+        }
         _ => return Err(AppError::new("E_FORMAT", format)),
     }
-    Ok(data)
+    (writer.progress)(start + span);
+    Ok(writer.bytes)
 }
 fn image_bytes(
     input: &[u8],
@@ -231,8 +268,10 @@ fn image_bytes(
     options: &Options,
     target: Option<u64>,
     mode: Mode,
+    progress: &mut dyn FnMut(f64),
 ) -> Result<(Vec<u8>, String), AppError> {
     let original = image::load_from_memory(input).map_err(|e| AppError::new("E_PROCESS", e))?;
+    progress(0.18);
     let mut img = if mode != Mode::Convert {
         match (options.image_width, options.image_height) {
             (Some(w), Some(h)) if w > 0 && h > 0 => {
@@ -252,6 +291,7 @@ fn image_bytes(
     } else {
         original
     };
+    progress(0.30);
     let mut best = Vec::new();
     let mut met = false;
     let q_start = if mode == Mode::Convert {
@@ -262,17 +302,34 @@ fn image_bytes(
     if mode != Mode::Convert && q_start < 100 && matches!(format, "png" | "webp") {
         let step = 1 + (100 - q_start) / 5;
         let mut pixels = img.to_rgba8();
-        for pixel in pixels.pixels_mut() {
-            for channel in &mut pixel.0[..3] {
-                *channel = ((*channel as u16 / step as u16) * step as u16) as u8;
+        let width = pixels.width().max(1) as usize;
+        let height = pixels.height().max(1) as usize;
+        for (row, line) in pixels.rows_mut().enumerate() {
+            for pixel in line.take(width) {
+                for channel in &mut pixel.0[..3] {
+                    *channel = ((*channel as u16 / step as u16) * step as u16) as u8;
+                }
+            }
+            if row % 64 == 0 {
+                progress(0.30 + 0.12 * row as f64 / height as f64);
             }
         }
         img = DynamicImage::ImageRgba8(pixels);
     }
+    progress(0.43);
+    let mut attempt = 0_i32;
     for scale in 0..8 {
         let mut q = q_start;
         loop {
-            let mut bytes = encode_image(&img, format, q)?;
+            let (stage, span) = if target.is_some() {
+                let remainder = 0.65_f64.powi(attempt.min(30));
+                (0.43 + 0.48 * (1.0 - remainder), 0.48 * 0.35 * remainder)
+            } else {
+                (0.43, 0.49)
+            };
+            progress(stage);
+            let mut bytes = encode_image(&img, format, q, progress, stage, span)?;
+            attempt += 1;
             if options.keep_metadata && matches!(format, "jpg" | "jpeg") {
                 bytes = jpeg_metadata(input, bytes);
             } else if options.keep_metadata && format == "png" {
@@ -304,6 +361,7 @@ fn image_bytes(
         let h = (img.height() as f32 * 0.85) as u32;
         img = img.resize(w.max(1), h.max(1), image::imageops::FilterType::Lanczos3);
     }
+    progress(0.94);
     Ok((
         best,
         if met {
@@ -378,7 +436,7 @@ fn video(
             }
         });
     let progress_file = tempfile::NamedTempFile::new()?;
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = background_command(ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
     cmd.arg("-progress").arg(progress_file.path());
     if options.trim_start > 0.0 {
@@ -479,7 +537,7 @@ fn video(
                     .filter_map(|n| n.parse::<f64>().ok())
                     .last()
                 {
-                    progress((us / 1_000_000.0 / duration).clamp(0.0, 0.99));
+                    progress(0.08 + 0.86 * (us / 1_000_000.0 / duration).clamp(0.0, 1.0));
                 }
             }
         }
@@ -514,6 +572,7 @@ pub fn process_with_progress(
     progress: &mut dyn FnMut(f64),
 ) -> Result<ReportRow, AppError> {
     let start = Instant::now();
+    progress(0.02);
     let before = fs::metadata(input)?.len();
     if let (Some(w), Some(h)) = (options.image_width, options.image_height) {
         if w == 0 || h == 0 || w > 16384 || h > 16384 || u64::from(w) * u64::from(h) > 100_000_000 {
@@ -617,15 +676,16 @@ pub fn process_with_progress(
                     ));
                 }
                 let bytes = fs::read(input)?;
+                progress(0.08);
                 let (mut encoded, note) = if mode == Mode::Convert
                     && format == model::extension(input)
                     && options.keep_metadata
                 {
                     (bytes.clone(), String::new())
                 } else {
-                    image_bytes(&bytes, &format, options, target, mode)?
+                    image_bytes(&bytes, &format, options, target, mode, progress)?
                 };
-                warning = note;
+                let _ = note;
                 if mode == Mode::Compress
                     && encoded.len() >= bytes.len()
                     && options.max_width == 0
@@ -648,6 +708,7 @@ pub fn process_with_progress(
                 {
                     warning.push_str(" Image metadata is not retained by this encoder.");
                 }
+                progress(0.97);
                 storage::atomic_write(
                     &out,
                     &encoded,
@@ -667,6 +728,7 @@ pub fn process_with_progress(
                     cancel,
                     progress,
                 )?;
+                progress(0.97);
                 temp.as_file().sync_all()?;
                 if matches!(conflict, model::Conflict::Overwrite) {
                     temp.persist(&out).map_err(|e| AppError::from(e.error))?;
@@ -713,6 +775,7 @@ pub fn process_with_progress(
         }
     }
     row.after = fs::metadata(&out)?.len();
+    progress(1.0);
     if let Some(t) = target {
         if row.after > t {
             warning.push_str(" Output exceeds the requested size.");
@@ -754,4 +817,82 @@ mod tests {
         assert!(minify_json("{broken}").is_err());
         Ok(())
     }
+}
+
+/// Predict with the same encoder used by processing. Large images use a bounded sample.
+pub fn predict_image(path: &Path, options: &Options, mode: Mode) -> Result<u64, AppError> {
+    let source = model::extension(path);
+    let format = if mode == Mode::Compress || options.format.is_empty() {
+        source.clone()
+    } else {
+        options.format.to_ascii_lowercase()
+    };
+    model::compatible(path, &format).map_err(|c| AppError::new(c, &format))?;
+    let (width, height) =
+        image::image_dimensions(path).map_err(|e| AppError::new("E_PROCESS", e))?;
+    let mut prediction_options = options.clone();
+    prediction_options.target = model::Target::Quality;
+    if u64::from(width) * u64::from(height) <= 8_000_000 {
+        let input = fs::read(path)?;
+        if mode == Mode::Convert && format == source && options.keep_metadata {
+            return Ok(input.len() as u64);
+        }
+        let (encoded, _) = image_bytes(
+            &input,
+            &format,
+            &prediction_options,
+            None,
+            mode,
+            &mut |_| {},
+        )?;
+        let size = encoded.len() as u64;
+        if mode == Mode::Compress
+            && options.image_width.is_none()
+            && options.image_height.is_none()
+            && options.max_width == 0
+            && options.keep_metadata
+        {
+            return Ok(size.min(input.len() as u64));
+        }
+        return Ok(size);
+    }
+    let image = image::open(path).map_err(|e| AppError::new("E_PROCESS", e))?;
+    let sample = image.thumbnail(1200, 1200);
+    let sample_area = u64::from(sample.width()) * u64::from(sample.height());
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    sample
+        .write_to(&mut buffer, image::ImageFormat::Png)
+        .map_err(|e| AppError::new("E_PROCESS", e))?;
+    let scale = f64::from(sample.width()) / f64::from(width.max(1));
+    prediction_options.image_width = options
+        .image_width
+        .map(|w| (f64::from(w) * scale).round().max(1.0) as u32);
+    prediction_options.image_height = options
+        .image_height
+        .map(|h| (f64::from(h) * scale).round().max(1.0) as u32);
+    prediction_options.max_width = if options.max_width == 0 {
+        0
+    } else {
+        (f64::from(options.max_width) * scale).round().max(1.0) as u32
+    };
+    prediction_options.keep_metadata = false;
+    let (encoded, _) = image_bytes(
+        &buffer.into_inner(),
+        &format,
+        &prediction_options,
+        None,
+        mode,
+        &mut |_| {},
+    )?;
+    let ratio = (u64::from(width) * u64::from(height)) as f64 / sample_area.max(1) as f64;
+    let size = (encoded.len() as f64 * ratio).round() as u64;
+    if mode == Mode::Compress
+        && options.image_width.is_none()
+        && options.image_height.is_none()
+        && options.max_width == 0
+        && options.keep_metadata
+    {
+        return Ok(size.min(fs::metadata(path)?.len()));
+    }
+    Ok(size)
 }
